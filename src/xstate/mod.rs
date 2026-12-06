@@ -422,7 +422,7 @@ impl XState {
             .unwrap();
     }
 
-    pub fn handle_events(&mut self, server_state: &mut super::RealServerState) {
+    pub fn handle_events(&mut self, server_state: &mut super::RealServerState) -> bool {
         macro_rules! unwrap_or_skip_bad_window_cont {
             ($err:expr) => {
                 unwrap_or_skip_bad_window!($err, continue)
@@ -433,6 +433,7 @@ impl XState {
             server_state.set_x_cursor_name(name.as_deref());
         }
 
+        let mut handled = false;
         let mut ignored_windows = Vec::new();
         while let Some(event) = match self.connection.poll_for_event() {
             Ok(event) => event,
@@ -443,6 +444,7 @@ impl XState {
             }
             Err(e) => panic!("{e:?}"),
         } {
+            handled = true;
             trace!("x11 event: {event:?}");
 
             if self.handle_selection_event(&event, server_state) {
@@ -535,6 +537,11 @@ impl XState {
                     server_state.reconfigure_window(e);
                 }
                 xcb::Event::X(x::Event::UnmapNotify(e)) => {
+                    if e.window() == self.root {
+                        warn!("ignoring UnmapNotify for the root window");
+                        continue;
+                    }
+
                     trace!("unmap event: {:?}", e.event());
                     server_state.unmap_window(e.window());
                     self.remove_client(e.window());
@@ -653,6 +660,7 @@ impl XState {
 
             server_state.run();
         }
+        handled
     }
 
     /// The XFixes name of a cursor, `None` for an unnamed one.
@@ -1548,7 +1556,9 @@ impl WindowRoleHeuristics {
                     );
                 }
                 x if x == window_atoms.utility => {
-                    return WindowRole::new_basic(motif_no_decor && forced_size);
+                    return WindowRole::new_basic(
+                        self.has_transient_for && motif_no_decor && forced_size,
+                    );
                 }
                 x if x == window_atoms.splash => return WindowRole::Splash,
                 x if [

@@ -1175,7 +1175,10 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
 
         let globals = std::mem::take(&mut self.world.removed_globals);
         for global in globals {
-            let (global_struct, global_id) = self.globals_map.remove(&global).unwrap();
+            let Some((global_struct, global_id)) = self.globals_map.remove(&global) else {
+                debug!("ignoring removal of unknown global {global:?}");
+                continue;
+            };
             self.dh.disable_global::<InnerServerState<S>>(global_id);
             if global_struct.interface == <WlOutput>::interface().name {
                 self.remove_output(global, connection);
@@ -1306,12 +1309,12 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             return;
         };
 
-        if let Some(mut role) = data.get::<&mut SurfaceRole>() {
-            if let SurfaceRole::Toplevel(Some(data)) = &mut *role {
-                data.toplevel.set_title(title.name().to_string());
-                if let Some(d) = &mut data.decoration.satellite {
-                    d.set_title(&self.world, title.name());
-                }
+        if let Some(mut role) = data.get::<&mut SurfaceRole>()
+            && let SurfaceRole::Toplevel(Some(data)) = &mut *role
+        {
+            data.toplevel.set_title(title.name().to_string());
+            if let Some(d) = &mut data.decoration.satellite {
+                d.set_title(&self.world, title.name());
             }
         }
     }
@@ -1330,10 +1333,10 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         let mut win = data.get::<&mut WindowData>().unwrap();
 
         let class = win.attrs.class.insert(class);
-        if let Some(role) = data.get::<&SurfaceRole>() {
-            if let SurfaceRole::Toplevel(Some(data)) = &*role {
-                data.toplevel.set_app_id(class.to_string());
-            }
+        if let Some(role) = data.get::<&SurfaceRole>()
+            && let SurfaceRole::Toplevel(Some(data)) = &*role
+        {
+            data.toplevel.set_app_id(class.to_string());
         }
     }
 
@@ -1396,12 +1399,11 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
 
         if win.attrs.decorations != Some(decorations) {
             debug!("setting {window:?} decorations {decorations:?}");
-            if let Some(role) = data.get::<&SurfaceRole>() {
-                if let SurfaceRole::Toplevel(Some(data)) = &*role {
-                    if let Some(decoration) = &data.decoration.wl {
-                        decoration.set_mode(decorations.into());
-                    }
-                }
+            if let Some(role) = data.get::<&SurfaceRole>()
+                && let SurfaceRole::Toplevel(Some(data)) = &*role
+                && let Some(decoration) = &data.decoration.wl
+            {
+                decoration.set_mode(decorations.into());
             }
             win.attrs.decorations = Some(decorations);
         }

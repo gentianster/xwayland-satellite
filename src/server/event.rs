@@ -370,14 +370,14 @@ impl SurfaceEvents {
             };
             let height = if pending.height > 0 {
                 let mut logical_height = pending.height;
-                if let SurfaceRole::Toplevel(Some(toplevel)) = role {
-                    if let Some(d) = &toplevel.decoration.satellite {
-                        let surface_width = (width as f64 / scale_factor.0).ceil() as i32;
-                        if d.will_draw_decorations(surface_width) {
-                            logical_height = (logical_height
-                                - DecorationsDataSatellite::TITLEBAR_HEIGHT)
-                                .max(DecorationsDataSatellite::TITLEBAR_HEIGHT);
-                        }
+                if let SurfaceRole::Toplevel(Some(toplevel)) = role
+                    && let Some(d) = &toplevel.decoration.satellite
+                {
+                    let surface_width = (width as f64 / scale_factor.0).ceil() as i32;
+                    if d.will_draw_decorations(surface_width) {
+                        logical_height = (logical_height
+                            - DecorationsDataSatellite::TITLEBAR_HEIGHT)
+                            .max(DecorationsDataSatellite::TITLEBAR_HEIGHT);
                     }
                 }
                 (logical_height as f64 * scale_factor.0) as u16
@@ -572,10 +572,10 @@ pub(super) fn update_surface_viewport(
     }
     debug!("{} viewport: {width}x{height}", surface.id());
 
-    if let Some(hints) = size_hints {
-        if let Some(data) = toplevel_data {
-            update_size_hints(data, hints, scale_factor.0);
-        };
+    if let Some(hints) = size_hints
+        && let Some(data) = toplevel_data
+    {
+        update_size_hints(data, hints, scale_factor.0);
     }
 }
 
@@ -756,7 +756,7 @@ impl Event for client::wl_pointer::Event {
                     .copied()
                     .is_some_and(|key| state.world.contains(key))
                 {
-                    trace!("resending enter ({serial}) before {}", event_str);
+                    trace!("resending enter ({serial}) before {event_str}");
                     let enter_event = client::wl_pointer::Event::Enter {
                         serial: *serial,
                         surface: surface.clone(),
@@ -1817,10 +1817,11 @@ impl OutputEvent {
                 height,
                 refresh,
             } => {
-                let Ok((output, dimensions)) = state
-                    .world
-                    .query_one_mut::<(&WlOutput, &mut OutputDimensions)>(target)
-                else {
+                let Ok((output, dimensions, xdg)) = state.world.query_one_mut::<(
+                    &WlOutput,
+                    &mut OutputDimensions,
+                    Option<&XdgOutputServer>,
+                )>(target) else {
                     return;
                 };
 
@@ -1835,6 +1836,13 @@ impl OutputEvent {
                 }
                 if !scaled {
                     output.mode(convert_wenum(flags), width, height, refresh);
+                    if let Some(xdg) = xdg {
+                        if dimensions.rotated_90 {
+                            xdg.logical_size(dimensions.height, dimensions.width);
+                        } else {
+                            xdg.logical_size(dimensions.width, dimensions.height);
+                        }
+                    }
                 }
             }
             Event::Scale { factor } => {
@@ -1871,15 +1879,23 @@ impl OutputEvent {
                         .get::<&mut OutputDimensions>(target)
                         .unwrap()
                         .batch_pending = false;
-                }
-                if !scaled {
-                    state.world.get::<&WlOutput>(target).unwrap().done();
+                } else {
+                    let Ok((output, xdg)) = state
+                        .world
+                        .query_one_mut::<(&WlOutput, Option<&XdgOutputServer>)>(target)
+                    else {
+                        return;
+                    };
+                    if let Some(xdg) = xdg {
+                        xdg.done();
+                    }
+                    output.done();
                 }
             }
             _ => simple_event_shunt! {
                 state.world.get::<&WlOutput>(target).unwrap(),
                 event: client::wl_output::Event => [
-                    Description { description }
+                    Description { description },
                 ]
             },
         }
