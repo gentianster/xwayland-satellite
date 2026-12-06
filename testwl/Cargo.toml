@@ -12,4 +12,3 @@ wayland-server.workspace = true
 wayland-scanner.workspace = true
 wl_drm = { path = "../wl_drm" }
 rustix = { workspace = true, features = ["pipe"] }
-rustversion = "1.0.22"
