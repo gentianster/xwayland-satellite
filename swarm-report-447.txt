@@ -1,0 +1,30 @@
+Task #447 worker report (agy)
+Branch: swarm/task-447
+PR: https://github.com/gentianster/xwayland-satellite/pull/5
+
+Summary:
+Reviewed and verified the X11 toplevel geometry clamping implementation (commit c9fdfc4,
+present in this branch's history alongside spec-geometry-clamp-2026-12-31.md from #446)
+against the Task #447 requirements:
+
+1. Size clamp: `src/server/geometry.rs::clamp_to_work_area` shrinks width and height to
+   fit the target output's logical work area (`OutputDimensions::x11_rect`).
+2. Position clamp: translates overflowing coordinates into the work area so the top edge
+   (title bar) is guaranteed to lie inside the output.
+3. Passthrough: requests already fitting within the work area are returned unchanged, and
+   `ConfigureRequest` only sends modified fields.
+4. State path excluded: `_NET_WM_STATE` maximized and fullscreen toplevels (and the
+   output-size fullscreen heuristic on map) bypass clamping, preserving PR #4 behavior.
+5. Output selection: `select_work_area` picks the output containing `(req.x, req.y)`, then
+   the window's current output, then maximum overlap, then the first output.
+
+Verification:
+- `cargo test`: 169 unit tests + 48 integration tests passed (0 failed), including:
+  - `server::geometry::tests::{oversized_request_is_shrunk, overflowing_position_is_translated, fitting_request_passes_through, empty_work_area_is_ignored, output_containing_position_wins, fallbacks_when_position_is_off_every_output}`
+  - `server::tests::{oversized_toplevel_clamped_on_map, fitting_toplevel_not_clamped, configure_request_clamped, clamp_ignores_state_driven_geometry}`
+
+Note for post-deploy on-device verification:
+- Launch DaVinci Resolve on ShojiWM and verify the window fits within the main display
+  and its title bar is visible and grabbable across restarts. If ShojiWM's SSD decoration
+  band still obscures the title row, a follow-up can subtract the decoration margin or
+  use `xdg_toplevel.configure_bounds` per `spec-geometry-clamp-2026-12-31.md`.
