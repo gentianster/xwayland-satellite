@@ -1605,6 +1605,17 @@ pub enum SetState {
     Toggle,
 }
 
+impl SetState {
+    /// Whether the state should be on after applying this action to `current`.
+    pub fn resolve(self, current: bool) -> bool {
+        match self {
+            SetState::Remove => false,
+            SetState::Add => true,
+            SetState::Toggle => !current,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, num_enum::TryFromPrimitive)]
 #[repr(u32)]
 pub enum WmState {

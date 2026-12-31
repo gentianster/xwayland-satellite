@@ -1,0 +1,25 @@
+Task #441 worker report (claude)
+Branch: swarm/task-441
+PR: https://github.com/gentianster/xwayland-satellite/pull/3
+
+Implementer: claude (Claude Code). The spec named agy as implementer; this task was assigned to claude.
+
+Root cause: H1 ruled out (ShojiWM's forced-Maximized hack is commented out and it treats a
+no-op unmaximize as "no change"). H3 ruled out. It was a variant of H2: satellite only mirrored
+fullscreen/maximized to _NET_WM_STATE when a configure changed its cached flags (initially false).
+So a MAXIMIZED atom the client wrote itself before mapping (Qt restoring a saved state) was never
+cleared. A Remove for an already-off state also had no effect, because no configure or change
+followed.
+
+Fix:
+- First toplevel configure writes both states to the property unconditionally.
+- Add/Remove matching the compositor's last reported state writes that state directly.
+  The request is still forwarded, and satellite never sets atoms the compositor didn't report.
+
+Tests: cargo test passes (158 unit + 47 integration; integration needs XDG_RUNTIME_DIR set).
+4 new tests; 2 of them fail on the old code. Clippy errors are only in pre-existing code.
+
+NOT DONE: on-device acceptance on gebuntu (ShojiWM + Resolve 21.2.2: xprop matches,
+move/resize/quit, restart restores the same geometry). This needs satellite swapped in the live
+session by Gen. Resolve may have already saved the bad 5160-wide maximized state; reset it once
+before checking.
