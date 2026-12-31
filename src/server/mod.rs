@@ -545,6 +545,10 @@ pub struct InnerServerState<S: X11Selection> {
     x_cursor_shape: Option<Shape>,
     host_position_manager: Option<crate::position_protocol::client::shoji_xwayland_position_manager_v1::ShojiXwaylandPositionManagerV1>,
     deferred_position_inputs: Vec<(Entity, ObjectEvent, Option<client::wl_surface::WlSurface>)>,
+    /// Name of the output that geometries fitting no single output are
+    /// clamped into (`XWAYLAND_SATELLITE_PRIMARY_OUTPUT`); the largest output
+    /// when unset or not connected.
+    primary_output_name: Option<String>,
 }
 
 impl<S: X11Selection> ServerState<NoConnection<S>> {
@@ -640,6 +644,12 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
             .contents()
             .with_list(|globals| handle_new_globals::<S>(&mut globals_map, &dh, globals));
 
+        let primary_output_name = {
+            let _env = crate::env_read_guard();
+            std::env::var("XWAYLAND_SATELLITE_PRIMARY_OUTPUT")
+                .ok()
+                .filter(|name| !name.is_empty())
+        };
         let mut world = MyWorld::new(global_list);
         let host_position_manager = if scaling_config.enabled {
             let key = world.spawn(());
@@ -690,6 +700,7 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
             x_cursor_shape: None,
             host_position_manager,
             deferred_position_inputs: Vec::new(),
+            primary_output_name,
             decoration_manager,
             world,
         };
@@ -1471,6 +1482,12 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         !win.mapped || win.attrs.role.is_popup()
     }
 
+    /// Override the primary output name read from
+    /// `XWAYLAND_SATELLITE_PRIMARY_OUTPUT`.
+    pub fn set_primary_output_name(&mut self, name: Option<String>) {
+        self.primary_output_name = name;
+    }
+
     /// Every output's rectangle in X11 root coordinates.
     fn output_work_areas(&self) -> Vec<(Entity, geometry::Rect)> {
         let mut areas = self
@@ -1503,8 +1520,19 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             .ok()
             .and_then(|o| areas.iter().find(|(e, _)| *e == o.0).map(|(_, r)| *r));
         let outputs = areas.iter().map(|(_, r)| *r).collect::<Vec<_>>();
+        let names = areas
+            .iter()
+            .map(|(e, _)| self.world.get::<&event::OutputName>(*e).ok())
+            .collect::<Vec<_>>();
+        let primary = geometry::select_primary(
+            self.primary_output_name.as_deref(),
+            names
+                .iter()
+                .map(|n| n.as_deref().map(|n| n.0.as_str()))
+                .zip(outputs.iter().copied()),
+        );
         let req_rect = geometry::Rect::from(req);
-        let Some(work) = geometry::select_work_area(req_rect, current, &outputs) else {
+        let Some(work) = geometry::select_work_area(req_rect, current, primary, &outputs) else {
             return req;
         };
         let clamped = geometry::clamp_to_work_area(req_rect, work);

@@ -1631,6 +1631,101 @@ fn configure_request_clamped() {
     assert_eq!(current.width, 100);
 }
 
+/// Two outputs stacked like gebuntu's: a small one on top (WL-1, 1000x1000 at
+/// 0,0) and a larger main one below it (WL-2, 2000x1000 at 0,1000).
+fn stacked_outputs(f: &mut TestFixture<FakeXConnection>) {
+    f.new_output(0, 0);
+    f.run();
+    f.run();
+    let (_, main) = f.new_output(0, 1000);
+    main.mode(s_proto::wl_output::Mode::Current, 2000, 1000, 60000);
+    main.done();
+    f.run();
+    f.run();
+}
+
+fn unmapped_window(f: &mut TestFixture<FakeXConnection>, win: Window) {
+    f.new_window(
+        win,
+        false,
+        WindowData {
+            mapped: false,
+            dims: WindowDims {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 100,
+            },
+            fullscreen: false,
+            maximized: false,
+        },
+    );
+}
+
+/// A geometry that fits no single output is clamped into the primary output,
+/// not into the output its top-left corner is on (Resolve reopening with its
+/// top-left on the upper display). The largest output is the primary by
+/// default; `XWAYLAND_SATELLITE_PRIMARY_OUTPUT` selects one by name.
+#[test]
+fn non_fitting_request_clamped_into_primary_output() {
+    let (mut f, _comp) = TestFixture::new_with_compositor();
+    stacked_outputs(&mut f);
+    let win = Window::new(1);
+    unmapped_window(&mut f, win);
+
+    let clamp = |f: &TestFixture<FakeXConnection>, x, y, w, h| {
+        f.satellite
+            .clamp_configure_request(win, Some(x), Some(y), Some(w), Some(h))
+            .unwrap()
+            .1
+    };
+    let dims = |x, y, width, height| WindowDims {
+        x,
+        y,
+        width,
+        height,
+    };
+
+    // Top-left on WL-1, overflowing it: lands fully inside WL-2.
+    assert_eq!(clamp(&f, 0, 500, 1500, 800), dims(0, 1000, 1500, 800));
+    // Larger than everything: WL-2's whole area.
+    assert_eq!(clamp(&f, 0, 0, 5160, 2160), dims(0, 1000, 2000, 1000));
+    // Fitting requests keep their output, primary or not.
+    assert_eq!(clamp(&f, 100, 100, 800, 600), dims(100, 100, 800, 600));
+    assert_eq!(clamp(&f, 900, 1200, 800, 600), dims(900, 1200, 800, 600));
+
+    // Configured by name.
+    f.satellite.set_primary_output_name(Some("WL-1".into()));
+    assert_eq!(clamp(&f, 0, 500, 1500, 800), dims(0, 200, 1000, 800));
+    // A name that is not connected falls back to the largest output.
+    f.satellite.set_primary_output_name(Some("DP-4".into()));
+    assert_eq!(clamp(&f, 0, 500, 1500, 800), dims(0, 1000, 1500, 800));
+}
+
+/// The same rule on initial map. The X window is clamped before the toplevel
+/// is created (see the debug log); its final position is the compositor's,
+/// which testwl leaves at 0,0, so only the size is checked: 1500 wide fits
+/// the primary WL-2, where WL-1 would have shrunk it to 1000.
+#[test]
+fn non_fitting_toplevel_mapped_into_primary_output() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    stacked_outputs(&mut f);
+    let win = Window::new(1);
+    map_with_dims(
+        &mut f,
+        &comp,
+        win,
+        WindowDims {
+            x: 0,
+            y: 500,
+            width: 1500,
+            height: 800,
+        },
+    );
+    let dims = f.connection().window(win).dims;
+    assert_eq!((dims.width, dims.height), (1500, 800));
+}
+
 /// Maximize/fullscreen are _NET_WM_STATE driven; the clamp keeps out of them.
 #[test]
 fn clamp_ignores_state_driven_geometry() {
