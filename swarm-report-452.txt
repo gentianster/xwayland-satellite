@@ -1,0 +1,10 @@
+Task #452: Fix fullscreen-at-map coordinate bug under mixed scale
+Branch: swarm/task-452
+Implementer: agy (adopting reference implementation 5d48a38 from swarm/task-451)
+
+Summary:
+- Adopted the reference implementation in commit 5d48a38 (swarm/task-451) on branch swarm/task-452.
+- `looks_fullscreen` in `src/server/geometry.rs` now compares window dimensions against output X11 root rects (`output_work_areas()`) instead of raw `OutputDimensions`, and requires the window to sit on that output's origin or at the root origin `(0, 0)`.
+- `WindowData::size_clamped` in `src/server/mod.rs` tracks whether `clamp_configure_request` altered the requested size so clamped windows (e.g. `xterm -geometry 800x600+100+100` clamped to an output's exact X11 size) are excluded from the fullscreen-at-map heuristic.
+- Verified all tests pass (`cargo test --lib`: 179 passed; `tests/integration.rs`: 48 passed), including the mixed-scale 3-output fixture tests in `src/server/tests/scaling.rs`.
+- Note: Live hardware verification (`xterm` / `xmessage` on gebuntu after rebuilding/deploying with updated ShojiWM pin) is out of scope for this offline repo task and remains for deployment verification.
