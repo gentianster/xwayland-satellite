@@ -24,3 +24,8 @@ NOT DONE (human gate, Gen):
 3. Restart the session.
 4. Check Resolve 21.2.2: xprop matches the real state, move/resize/quit work, and a restart restores the same geometry.
    Reset Resolve's saved 5160-wide maximized layout first if it is still there.
+
+Design gate: #442 is the spec-confirmation task for the held impl task #443 (agy). I updated #443's spec
+(design-held --action update) with a "確定事項" section. It records the confirmed root cause, tells agy to
+verify and extend PR #3 rather than re-implement, and adds the ShojiWM rev-pin prerequisite for on-device checks.
+I reconfirmed #443 on submit.
