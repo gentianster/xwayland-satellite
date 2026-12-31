@@ -29,3 +29,10 @@ Caveat (same as #445): the work area is the output's logical size. The composito
 band sits outside the X window, so if it still covers the title row on device, a follow-up
 could subtract a decoration margin or use configure_bounds.
 Note: #445 is CANCELLED and #446 replaces it. Implementation task #447 (agy) is held by the design gate. Its work is already done on this branch (c9fdfc4), so #447 only needs to review or reuse it, not redo it.
+
+Attempt 2 (review fixes):
+- Added the spec itself as spec-geometry-clamp-2026-12-31.md (task spec text, canonical) and
+  sealed it as an artifact alongside this report.
+- Added a note to requirement 2 and the acceptance criteria: the clamp works on the X window
+  rectangle. If the SSD decoration band still hides the title row on device, #447 should
+  account for the decoration margin (configure_bounds or subtract the margin from the work area).
