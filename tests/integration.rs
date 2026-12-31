@@ -2733,6 +2733,84 @@ fn client_maximize() {
 }
 
 #[test]
+fn client_maximize_stale_property_cleared() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+
+    let win_toplevel = connection.new_window(connection.root, 0, 0, 20, 20, false);
+
+    // Client writes MAXIMIZED into _NET_WM_STATE before mapping (e.g. Qt restoring
+    // saved state), alongside another unrelated state atom that must be preserved.
+    connection.set_property(
+        win_toplevel,
+        x::ATOM_ATOM,
+        connection.atoms.net_wm_state,
+        &[
+            connection.atoms.skip_taskbar,
+            connection.atoms.maximized_vert,
+            connection.atoms.maximized_horz,
+        ],
+    );
+
+    f.map_as_toplevel(&mut connection, win_toplevel);
+
+    let read_states = |connection: &Connection| {
+        connection
+            .get_reply(&x::GetProperty {
+                delete: false,
+                window: win_toplevel,
+                property: connection.atoms.net_wm_state,
+                r#type: x::ATOM_ATOM,
+                long_offset: 0,
+                long_length: 8,
+            })
+            .value::<x::Atom>()
+            .to_vec()
+    };
+
+    let states = read_states(&connection);
+    assert!(states.contains(&connection.atoms.skip_taskbar));
+    assert!(
+        !states.contains(&connection.atoms.maximized_vert)
+            && !states.contains(&connection.atoms.maximized_horz),
+        "first configure must clear pre-map MAXIMIZED atoms: {states:?}"
+    );
+
+    // Client writes MAXIMIZED back after mapping; a Remove client message must still
+    // clear it even though the compositor already considers the toplevel unmaximized.
+    connection.set_property(
+        win_toplevel,
+        x::ATOM_ATOM,
+        connection.atoms.net_wm_state,
+        &[
+            connection.atoms.skip_taskbar,
+            connection.atoms.maximized_vert,
+            connection.atoms.maximized_horz,
+        ],
+    );
+    connection.send_client_message(&x::ClientMessageEvent::new(
+        win_toplevel,
+        connection.atoms.net_wm_state,
+        x::ClientMessageData::Data32([
+            SetState::Remove as u32,
+            connection.atoms.maximized_vert.resource_id(),
+            connection.atoms.maximized_horz.resource_id(),
+            0,
+            0,
+        ]),
+    ));
+    f.wait_and_dispatch();
+
+    let states = read_states(&connection);
+    assert!(states.contains(&connection.atoms.skip_taskbar));
+    assert!(
+        !states.contains(&connection.atoms.maximized_vert)
+            && !states.contains(&connection.atoms.maximized_horz),
+        "Remove must clear stale MAXIMIZED atoms: {states:?}"
+    );
+}
+
+#[test]
 fn client_minimize() {
     let mut f = Fixture::new();
     let mut connection = Connection::new(&f.display);
