@@ -3,6 +3,7 @@ pub(crate) mod cursor_shape;
 mod decoration;
 mod dispatch;
 mod event;
+mod geometry;
 mod position;
 pub(crate) mod selection;
 #[cfg(test)]
@@ -1470,6 +1471,94 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         !win.mapped || win.attrs.role.is_popup()
     }
 
+    /// Every output's rectangle in X11 root coordinates.
+    fn output_work_areas(&self) -> Vec<(Entity, geometry::Rect)> {
+        let mut areas = self
+            .world
+            .query::<(&OutputDimensions, Option<&OutputScaleFactor>)>()
+            .iter()
+            .filter_map(|(entity, (dimensions, scale))| {
+                dimensions
+                    .x11_rect(
+                        &self.global_output_offset,
+                        self.scaling_config.enabled,
+                        self.current_scale,
+                        scale.map_or(1.0, OutputScaleFactor::get),
+                    )
+                    .map(|rect| (entity, rect))
+            })
+            .collect::<Vec<_>>();
+        // Query order is arbitrary; keep the fallback choice stable.
+        areas.sort_by_key(|(_, r)| (r.y, r.x));
+        areas
+    }
+
+    /// Clamp a client-requested toplevel geometry to its output's work area.
+    /// See [`geometry::clamp_to_work_area`].
+    fn clamp_to_output(&self, entity: Entity, req: WindowDims) -> WindowDims {
+        let areas = self.output_work_areas();
+        let current = self
+            .world
+            .get::<&OnOutput>(entity)
+            .ok()
+            .and_then(|o| areas.iter().find(|(e, _)| *e == o.0).map(|(_, r)| *r));
+        let outputs = areas.iter().map(|(_, r)| *r).collect::<Vec<_>>();
+        let req_rect = geometry::Rect::from(req);
+        let Some(work) = geometry::select_work_area(req_rect, current, &outputs) else {
+            return req;
+        };
+        let clamped = geometry::clamp_to_work_area(req_rect, work);
+        if clamped == req_rect {
+            return req;
+        }
+        debug!("clamping requested geometry {req:?} to work area {work:?}: {clamped:?}");
+        clamped.into()
+    }
+
+    /// Clamp the geometry an X11 ConfigureRequest asks for (fields the request
+    /// leaves out are taken from the window's current geometry).
+    /// Returns the window's current and the clamped geometry, or `None` when
+    /// the window is not subject to clamping: unknown,
+    /// override-redirect and popup windows, and toplevels the compositor has
+    /// maximized or fullscreened (that state is owned by `_NET_WM_STATE`).
+    /// Mapped toplevels only have their size clamped, since their position is
+    /// the compositor's.
+    pub fn clamp_configure_request(
+        &self,
+        window: x::Window,
+        x: Option<i16>,
+        y: Option<i16>,
+        width: Option<u16>,
+        height: Option<u16>,
+    ) -> Option<(WindowDims, WindowDims)> {
+        let entity = self.windows.get(&window).copied()?;
+        let data = self.world.entity(entity).ok()?;
+        let win = data.get::<&WindowData>()?;
+        if win.attrs.override_redirect || win.attrs.role.is_popup() {
+            return None;
+        }
+        match data.get::<&SurfaceRole>().as_deref() {
+            Some(SurfaceRole::Toplevel(Some(t))) if t.fullscreen || t.maximized => return None,
+            Some(SurfaceRole::Popup(_)) => return None,
+            _ => {}
+        }
+        let current = win.attrs.dims;
+        let req = WindowDims {
+            x: x.unwrap_or(current.x),
+            y: y.unwrap_or(current.y),
+            width: width.unwrap_or(current.width),
+            height: height.unwrap_or(current.height),
+        };
+        let mapped = win.mapped;
+        drop(win);
+        let mut clamped = self.clamp_to_output(entity, req);
+        if mapped {
+            clamped.x = req.x;
+            clamped.y = req.y;
+        }
+        Some((current, clamped))
+    }
+
     pub fn reconfigure_window(&mut self, event: x::ConfigureNotifyEvent) {
         // Read the parent's origin before borrowing this window's archetype mutably.
         let popup_parent_frame = self
@@ -1955,6 +2044,22 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
                     popup_for = None;
                     break;
                 }
+            }
+        }
+
+        if popup_for.is_none() && !fullscreen {
+            let dims = self.world.get::<&WindowData>(entity).unwrap().attrs.dims;
+            let clamped = self.clamp_to_output(entity, dims);
+            if clamped != dims {
+                self.world
+                    .get::<&mut WindowData>(entity)
+                    .unwrap()
+                    .attrs
+                    .dims = clamped;
+                // Applied to the X window from attrs.dims on the next sync.
+                self.world
+                    .insert_one(entity, PendingSurfaceState::default())
+                    .unwrap();
             }
         }
 
