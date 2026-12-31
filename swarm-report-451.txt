@@ -1,6 +1,11 @@
 Task #451 worker report (claude)
 Branch: swarm/task-451
 PR: none created (spec did not request one)
+Deliverable: spec-x11-placement-transform-2026-12-31.md (sealed as the
+authoritative spec). It corrects the #451 draft's diagnosis. Reference
+implementation: commit 5d48a38 on this branch, which #452 (agy) may adopt.
+Held task #452: spec and acceptance updated to the sealed spec (xterm sizes
+in cells), then reconfirmed.
 
 FINDINGS (live gebuntu session, deployed satellite = pin 19e932f / PR #5)
 
