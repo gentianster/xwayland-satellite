@@ -254,7 +254,31 @@ struct ToplevelData {
     xdg: XdgSurfaceData,
     fullscreen: bool,
     maximized: bool,
+    /// Whether `fullscreen`/`maximized` have been written to the X11 window's
+    /// `_NET_WM_STATE` at least once. Until then the property holds whatever the client
+    /// put there itself before mapping (e.g. a remembered MAXIMIZED), which our initial
+    /// `false` values say nothing about, so the first configure has to overwrite it.
+    states_synced: bool,
     decoration: decoration::DecorationsData,
+}
+
+impl ToplevelData {
+    /// If an Add/Remove request asks for the state the compositor already reported, returns
+    /// that state. The compositor doesn't have to send a configure for a request that
+    /// changes nothing, so the caller writes it to `_NET_WM_STATE` itself: the property
+    /// may disagree (e.g. the client set it on its own), and the request would otherwise
+    /// have no observable effect.
+    fn state_already(&self, state: super::xstate::SetState, current: bool) -> Option<bool> {
+        use crate::xstate::SetState;
+        let requested = match state {
+            SetState::Add => true,
+            SetState::Remove => false,
+            SetState::Toggle => return None,
+        };
+        // Before the first configure we don't know the compositor's state yet; that
+        // configure overwrites the property anyway.
+        (self.states_synced && requested == current).then_some(current)
+    }
 }
 
 #[derive(Debug)]
@@ -688,6 +712,20 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
 }
 
 impl<C: XConnection> ServerState<C> {
+    /// Handle a `_NET_WM_STATE` fullscreen request from an X11 client.
+    pub fn set_fullscreen(&mut self, window: x::Window, state: crate::xstate::SetState) {
+        if let Some(current) = self.inner.request_fullscreen(window, state) {
+            self.connection.set_fullscreen(window, current);
+        }
+    }
+
+    /// Handle a `_NET_WM_STATE` maximize request from an X11 client.
+    pub fn set_maximized(&mut self, window: x::Window, state: crate::xstate::SetState) {
+        if let Some(current) = self.inner.request_maximized(window, state) {
+            self.connection.set_maximized(window, current);
+        }
+    }
+
     pub fn run(&mut self) {
         if let Some(r) = self.queue.prepare_read() {
             let fd = r.connection_fd();
@@ -1565,7 +1603,12 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
 
     /// Run `f` on the mapped toplevel backing `window`, logging why we couldn't otherwise.
     /// `action` is spliced into that log, e.g. "set fullscreen on".
-    fn with_toplevel(&self, window: x::Window, action: &str, f: impl FnOnce(&ToplevelData)) {
+    fn with_toplevel<R>(
+        &self,
+        window: x::Window,
+        action: &str,
+        f: impl FnOnce(&ToplevelData) -> R,
+    ) -> Option<R> {
         let Some(data) = self
             .windows
             .get(&window)
@@ -1573,50 +1616,50 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             .and_then(|id| self.world.entity(id).ok())
         else {
             warn!("Tried to {action} unknown window {window:?}");
-            return;
+            return None;
         };
 
         let Some(role) = data.get::<&SurfaceRole>() else {
             warn!("Tried to {action} window without role: {window:?}");
-            return;
+            return None;
         };
 
         let SurfaceRole::Toplevel(Some(toplevel)) = &*role else {
             warn!("Tried to {action} an unmapped toplevel or non toplevel: {window:?}");
-            return;
+            return None;
         };
 
-        f(toplevel);
+        Some(f(toplevel))
     }
 
-    pub fn set_fullscreen(&mut self, window: x::Window, state: super::xstate::SetState) {
-        use crate::xstate::SetState;
-        self.with_toplevel(window, "set fullscreen on", |toplevel| match state {
-            SetState::Add => toplevel.toplevel.set_fullscreen(None),
-            SetState::Remove => toplevel.toplevel.unset_fullscreen(),
-            SetState::Toggle => {
-                if toplevel.fullscreen {
-                    toplevel.toplevel.unset_fullscreen()
-                } else {
-                    toplevel.toplevel.set_fullscreen(None)
-                }
+    /// Forward a `_NET_WM_STATE` fullscreen request to the compositor.
+    /// See [`ServerState::set_fullscreen`] for the return value.
+    fn request_fullscreen(
+        &self,
+        window: x::Window,
+        state: super::xstate::SetState,
+    ) -> Option<bool> {
+        self.with_toplevel(window, "set fullscreen on", |toplevel| {
+            match state.resolve(toplevel.fullscreen) {
+                true => toplevel.toplevel.set_fullscreen(None),
+                false => toplevel.toplevel.unset_fullscreen(),
             }
-        });
+            toplevel.state_already(state, toplevel.fullscreen)
+        })
+        .flatten()
     }
 
-    pub fn set_maximized(&mut self, window: x::Window, state: super::xstate::SetState) {
-        use crate::xstate::SetState;
-        self.with_toplevel(window, "set maximized on", |toplevel| match state {
-            SetState::Add => toplevel.toplevel.set_maximized(),
-            SetState::Remove => toplevel.toplevel.unset_maximized(),
-            SetState::Toggle => {
-                if toplevel.maximized {
-                    toplevel.toplevel.unset_maximized()
-                } else {
-                    toplevel.toplevel.set_maximized()
-                }
+    /// Forward a `_NET_WM_STATE` maximize request to the compositor.
+    /// See [`ServerState::set_maximized`] for the return value.
+    fn request_maximized(&self, window: x::Window, state: super::xstate::SetState) -> Option<bool> {
+        self.with_toplevel(window, "set maximized on", |toplevel| {
+            match state.resolve(toplevel.maximized) {
+                true => toplevel.toplevel.set_maximized(),
+                false => toplevel.toplevel.unset_maximized(),
             }
-        });
+            toplevel.state_already(state, toplevel.maximized)
+        })
+        .flatten()
     }
 
     pub fn minimize_window(&mut self, window: x::Window) {
@@ -2078,6 +2121,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             toplevel,
             fullscreen: false,
             maximized: false,
+            states_synced: false,
             decoration: DecorationsData {
                 wl: wl_decoration,
                 satellite: sat_decoration,

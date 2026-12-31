@@ -448,26 +448,33 @@ impl SurfaceEvents {
 
                 let mut role = data.get::<&mut SurfaceRole>().unwrap();
                 if let SurfaceRole::Toplevel(Some(toplevel)) = &mut *role {
+                    let window = *data.get::<&x::Window>().unwrap();
+                    // Normally only changes are mirrored to _NET_WM_STATE, but the property
+                    // can disagree with the compositor's state in ways a change check can't
+                    // see: the client may have set it before mapping, or rewritten it after.
+                    // So the first configure writes the compositor's state out unconditionally
+                    // (requests that change nothing are handled in ServerState::set_maximized
+                    // and set_fullscreen).
+                    let force_sync = !toplevel.states_synced;
+                    toplevel.states_synced = true;
+
                     let prev_fs = toplevel.fullscreen;
                     toplevel.fullscreen =
                         states.contains(&(u32::from(xdg_toplevel::State::Fullscreen) as u8));
-                    if toplevel.fullscreen != prev_fs {
-                        state.connection.set_fullscreen(
-                            *data.get::<&x::Window>().unwrap(),
-                            toplevel.fullscreen,
-                        );
-                        if let Some(decorations) = toplevel.decoration.satellite.as_mut() {
-                            decorations.handle_fullscreen(toplevel.fullscreen);
-                        }
+                    if toplevel.fullscreen != prev_fs || force_sync {
+                        state.connection.set_fullscreen(window, toplevel.fullscreen);
+                    }
+                    if toplevel.fullscreen != prev_fs
+                        && let Some(decorations) = toplevel.decoration.satellite.as_mut()
+                    {
+                        decorations.handle_fullscreen(toplevel.fullscreen);
                     }
 
                     let prev_max = toplevel.maximized;
                     toplevel.maximized =
                         states.contains(&(u32::from(xdg_toplevel::State::Maximized) as u8));
-                    if toplevel.maximized != prev_max {
-                        state
-                            .connection
-                            .set_maximized(*data.get::<&x::Window>().unwrap(), toplevel.maximized);
+                    if toplevel.maximized != prev_max || force_sync {
+                        state.connection.set_maximized(window, toplevel.maximized);
                     }
                 };
 

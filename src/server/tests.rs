@@ -1489,6 +1489,152 @@ fn maximized() {
     check(SetState::Toggle, false);
 }
 
+/// A client may write MAXIMIZED/FULLSCREEN into _NET_WM_STATE itself before mapping
+/// (Qt does when restoring a saved window state). If the compositor doesn't actually
+/// put the toplevel in those states, the first configure has to clear them - otherwise
+/// the property claims a state the window isn't in for as long as it lives.
+#[test]
+fn premap_net_wm_state_reconciled_on_first_configure() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let win = Window::new(1);
+    let (buffer, surface) = comp.create_surface();
+    f.new_window(
+        win,
+        false,
+        WindowData {
+            mapped: true,
+            dims: WindowDims {
+                x: 0,
+                y: 0,
+                width: 50,
+                height: 50,
+            },
+            fullscreen: true,
+            maximized: true,
+        },
+    );
+    f.map_window(&comp, win, &surface.obj, &buffer);
+    f.run();
+    let id = f.check_new_surface();
+
+    f.testwl
+        .configure_toplevel(id, 100, 100, vec![xdg_toplevel::State::Activated]);
+    f.run();
+
+    let data = f.satellite.connection.window(win);
+    assert!(!data.maximized, "stale MAXIMIZED kept on the X11 window");
+    assert!(!data.fullscreen, "stale FULLSCREEN kept on the X11 window");
+}
+
+/// The first configure must also mirror states the compositor *does* report, even
+/// though they can't be a change from our initial values in the property's eyes.
+#[test]
+fn first_configure_maximized_reaches_x11() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let win = Window::new(1);
+    let (buffer, surface) = comp.create_surface();
+    f.new_window(
+        win,
+        false,
+        WindowData {
+            mapped: true,
+            dims: WindowDims {
+                x: 0,
+                y: 0,
+                width: 50,
+                height: 50,
+            },
+            fullscreen: false,
+            maximized: false,
+        },
+    );
+    f.map_window(&comp, win, &surface.obj, &buffer);
+    f.run();
+    let id = f.check_new_surface();
+
+    f.testwl.configure_toplevel(
+        id,
+        100,
+        100,
+        vec![
+            xdg_toplevel::State::Activated,
+            xdg_toplevel::State::Maximized,
+        ],
+    );
+    f.run();
+    assert!(f.satellite.connection.window(win).maximized);
+}
+
+/// A Remove for a state the compositor already reports as off must still clear the
+/// property: the compositor needn't send a configure for a no-op unset_maximized, and
+/// the client can have put the atom there itself after mapping.
+#[test]
+fn remove_maximized_clears_stale_property() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let win = Window::new(1);
+    let (_, id) = f.create_toplevel(&comp, win);
+    assert!(!f.satellite.connection.window(win).maximized);
+
+    // Client writes the atom on its own; the compositor never maximized the toplevel.
+    f.satellite.connection.window_mut(win).maximized = true;
+    f.satellite.set_maximized(win, SetState::Remove);
+    f.run();
+    f.run();
+    assert!(
+        !f.testwl
+            .get_surface_data(id)
+            .unwrap()
+            .toplevel()
+            .states
+            .contains(&xdg_toplevel::State::Maximized)
+    );
+    assert!(!f.satellite.connection.window(win).maximized);
+
+    // Same for fullscreen.
+    f.satellite.connection.window_mut(win).fullscreen = true;
+    f.satellite.set_fullscreen(win, SetState::Remove);
+    f.run();
+    f.run();
+    assert!(!f.satellite.connection.window(win).fullscreen);
+
+    // Unrelated configures don't make satellite re-assert anything on its own.
+    f.satellite.connection.window_mut(win).maximized = false;
+    f.testwl
+        .configure_toplevel(id, 120, 120, vec![xdg_toplevel::State::Activated]);
+    f.run();
+    assert!(!f.satellite.connection.window(win).maximized);
+}
+
+/// If the compositor re-grants Maximized after a Remove, the property follows it.
+#[test]
+fn compositor_regranting_maximized_is_mirrored() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let win = Window::new(1);
+    let (_, id) = f.create_toplevel(&comp, win);
+
+    f.satellite.set_maximized(win, SetState::Add);
+    f.run();
+    f.run();
+    assert!(f.satellite.connection.window(win).maximized);
+
+    f.satellite.set_maximized(win, SetState::Remove);
+    f.run();
+    f.run();
+    assert!(!f.satellite.connection.window(win).maximized);
+
+    f.testwl.configure_toplevel(
+        id,
+        100,
+        100,
+        vec![
+            xdg_toplevel::State::Activated,
+            xdg_toplevel::State::Maximized,
+        ],
+    );
+    f.run();
+    assert!(f.satellite.connection.window(win).maximized);
+}
+
 #[test]
 fn minimized() {
     let (mut f, comp) = TestFixture::new_with_compositor();
