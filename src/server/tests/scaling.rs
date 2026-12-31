@@ -954,3 +954,202 @@ fn output_membership_keeps_nested_popups_in_parent_frame() {
         }
     }
 }
+
+// Task #451: initial X11 placement on gebuntu's mixed-scale layout (DP-4
+// scale 1, DP-2 and HDMI-A-3 scale 2 here, base scale 1.5). In X11 root
+// coordinates: DP-4 5160x2160+0+1080, DP-2 3840x2160+5160+1080,
+// HDMI-A-3 1920x1080+3240+0.
+
+/// Map an unmanaged toplevel with `dims` and report whether it became
+/// fullscreen and its resulting X11 size. The final position is the
+/// compositor's (testwl leaves it at 0,0), so only the size is reported.
+fn map_on_mixed_layout(
+    f: &mut TestFixture<FakeXConnection>,
+    comp: &Compositor,
+    win: Window,
+    dims: WindowDims,
+) -> (bool, (u16, u16)) {
+    let (buffer, surface) = comp.create_surface();
+    f.new_window(
+        win,
+        false,
+        WindowData {
+            mapped: true,
+            dims,
+            fullscreen: false,
+            maximized: false,
+        },
+    );
+    f.map_window(comp, win, &surface.obj, &buffer);
+    f.run();
+    let id = f.check_new_surface();
+    // Read the requested states before the configure below replaces them.
+    let fullscreen = f
+        .testwl
+        .get_surface_data(id)
+        .unwrap()
+        .toplevel()
+        .states
+        .contains(&xdg_toplevel::State::Fullscreen);
+    // 0x0: the client picks its own size, as compositors do for floating windows.
+    f.testwl
+        .configure_toplevel(id, 0, 0, vec![xdg_toplevel::State::Activated]);
+    f.run();
+    f.run();
+    let dims = f.connection().window(win).dims;
+    (fullscreen, (dims.width, dims.height))
+}
+
+fn dims(x: i16, y: i16, width: u16, height: u16) -> WindowDims {
+    WindowDims {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+#[test]
+fn mixed_scale_x11_rects() {
+    let (f, _, _) = three_outputs(Some(1.5));
+    let mut rects = f
+        .satellite
+        .output_work_areas()
+        .into_iter()
+        .map(|(_, r)| (r.x, r.y, r.width, r.height))
+        .collect::<Vec<_>>();
+    rects.sort();
+    assert_eq!(
+        rects,
+        [
+            (0, 1080, 5160, 2160),
+            (3240, 0, 1920, 1080),
+            (5160, 1080, 3840, 2160)
+        ]
+    );
+}
+
+/// (a) An ordinary 800x600+100+100 request keeps its size and does not become
+/// fullscreen.
+#[test]
+fn ordinary_request_keeps_its_size_on_mixed_layout() {
+    let (mut f, comp, _) = three_outputs(Some(1.5));
+    let (fullscreen, got) =
+        map_on_mixed_layout(&mut f, &comp, Window::new(1), dims(100, 100, 800, 600));
+    assert!(!fullscreen);
+    assert_eq!(got, (800, 600));
+
+    // Fitting requests on each output pass through untouched.
+    for (n, req) in [
+        dims(200, 1300, 800, 600),
+        dims(6000, 1500, 800, 600),
+        dims(3300, 100, 800, 600),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (fullscreen, got) = map_on_mixed_layout(&mut f, &comp, Window::new(10 + n as u32), req);
+        assert!(!fullscreen, "{req:?}");
+        assert_eq!(got, (req.width, req.height));
+    }
+}
+
+/// (b) The fullscreen heuristic compares against the outputs' X11 rects, not
+/// their raw mode sizes: DP-4's mode (3440x1440) is an ordinary window, its
+/// X11 size on its origin is fullscreen.
+#[test]
+fn fullscreen_heuristic_uses_x11_coordinates_on_mixed_layout() {
+    let (mut f, comp, _) = three_outputs(Some(1.5));
+    let (fullscreen, got) =
+        map_on_mixed_layout(&mut f, &comp, Window::new(1), dims(0, 1080, 3440, 1440));
+    assert!(!fullscreen);
+    assert_eq!(got, (3440, 1440));
+
+    for (n, req) in [
+        dims(0, 1080, 5160, 2160),
+        dims(5160, 1080, 3840, 2160),
+        dims(0, 0, 3840, 2160),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (fullscreen, _) = map_on_mixed_layout(&mut f, &comp, Window::new(10 + n as u32), req);
+        assert!(fullscreen, "{req:?}");
+    }
+}
+
+/// Resolve's restored 5160x2160+0+1103 is DP-4-sized but not on DP-4's
+/// origin: a normal window, clamped into DP-4.
+#[test]
+fn restored_output_sized_geometry_is_not_fullscreen() {
+    let (mut f, comp, _) = three_outputs(Some(1.5));
+    let (fullscreen, got) =
+        map_on_mixed_layout(&mut f, &comp, Window::new(1), dims(0, 1103, 5160, 2160));
+    assert!(!fullscreen);
+    assert_eq!(got, (5160, 2160));
+}
+
+/// A size the clamp produced never trips the fullscreen heuristic, even when
+/// it equals an output's rect exactly. `xterm -geometry 800x600` asks for
+/// 800x600 character cells = 4804x7804 pixels; clamped against a 3840x2160
+/// output that is exactly the output, and the deployed build turned the
+/// xterm fullscreen.
+#[test]
+fn clamped_request_is_not_fullscreen() {
+    let (mut f, comp, _) = three_outputs(Some(1.5));
+    for (n, (primary, req, want)) in [
+        // Clamped into DP-4's (the default primary's) whole rect.
+        (None, dims(0, 0, 9000, 9000), dims(0, 1080, 5160, 2160)),
+        // The xterm case, clamped into DP-4: only the height changes.
+        (
+            None,
+            dims(100, 100, 4804, 7804),
+            dims(100, 1080, 4804, 2160),
+        ),
+        // The same xterm clamped into DP-2: exactly DP-2's rect.
+        (
+            Some("WL-2"),
+            dims(100, 100, 4804, 7804),
+            dims(5160, 1080, 3840, 2160),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        f.satellite.set_primary_output_name(primary.map(Into::into));
+        let win = Window::new(1 + n as u32);
+        f.new_window(
+            win,
+            false,
+            WindowData {
+                mapped: false,
+                dims: dims(0, 0, 100, 100),
+                fullscreen: false,
+                maximized: false,
+            },
+        );
+        let (_, clamped) = f
+            .satellite
+            .clamp_configure_request(
+                win,
+                Some(req.x),
+                Some(req.y),
+                Some(req.width),
+                Some(req.height),
+            )
+            .unwrap();
+        assert_eq!(clamped, want);
+        // The X server applies the clamped ConfigureWindow.
+        f.reconfigure_window(win, clamped, false);
+
+        let (buffer, surface) = comp.create_surface();
+        f.map_window(&comp, win, &surface.obj, &buffer);
+        f.run();
+        let id = f.check_new_surface();
+        let states = &f.testwl.get_surface_data(id).unwrap().toplevel().states;
+        assert!(
+            !states.contains(&xdg_toplevel::State::Fullscreen),
+            "{req:?}"
+        );
+    }
+}

@@ -1,0 +1,57 @@
+Task #449 worker report (claude)
+Branch: swarm/task-449
+PR: none created (spec did not request one)
+
+IMPORTANT FINDING - the satellite-side change alone will NOT satisfy the on-device
+acceptance criterion. The observed symptom is caused by ShojiWM's placement, not
+by satellite's choice of output.
+
+Evidence (live gebuntu session, deployed PR #5 satellite, before this change):
+  xrandr (X11 root coords, base scale 1.5): DP-4 5160x2160+0+1080 (primary),
+  DP-2 3840x2160+5160+1080, HDMI-A-3 1920x1080+3240+0 (the upper display).
+  - Resolve's restored request (0,1103) lies ON DP-4 (DP-4 starts at y=1080), so
+    the old "output containing the position" rule already picked DP-4. The spec's
+    premise that (0,1103) belongs to the upper display is incorrect.
+  - tools/check-oversized-placement.sh (new; opens an xmessage at
+    5160x2160+0+1103 and reads back the result) gave:
+      window 5160x2160+4500+1079 -> FAIL
+    x=4500 is exactly centred on DP-2 (5160 + (3840-5160)/2). ShojiWM does not use
+    the X position satellite picks: window-manager.ts puts new windows on
+    getCurrentWorkspace() (the monitor ShojiWM treats as current, normally the one
+    under the cursor) and centres them with centeredFloatingRect(). Its size
+    constraint, constrainSteampunkFloating, only runs on DP-4 (WORKSPACE_OUTPUT).
+    If the cursor was on HDMI-A-3 when Resolve started, a DP-4-sized window centred
+    on a 1920x1080 output is "pushed toward the upper display and mostly invisible",
+    which matches what Gen saw.
+  - Satellite cannot tell the compositor which output to use: Wayland has no
+    client-side placement, and shoji-xwayland-position-v1 only sends positions
+    from the compositor to satellite.
+  => Needs a ShojiWM-side addendum (Gen's decision), e.g. in ~/.config/shojiwm/src/
+     window-manager.ts: open new floating windows that don't fit the current
+     monitor's usable area on WORKSPACE_OUTPUT (DP-4), and/or constrain floating
+     windows to the usable area on every monitor, not only DP-4. Not changed here
+     (out of this repo/task scope).
+
+What was implemented (spec items 1-3, as written):
+- src/server/geometry.rs: select_work_area(req, current, primary, outputs):
+  (a) an output whose area fully holds the request -> that output (passthrough);
+  (b) otherwise the primary output; (c) without one, the old fallback chain.
+  New select_primary(): output named by XWAYLAND_SATELLITE_PRIMARY_OUTPUT if
+  connected, else the largest output (first one on ties); on gebuntu both give DP-4.
+- src/server/mod.rs: reads XWAYLAND_SATELLITE_PRIMARY_OUTPUT at startup (empty = unset),
+  set_primary_output_name() override, clamp_to_output passes the primary through.
+  The state path (maximized/fullscreen) is still excluded, unchanged.
+- src/server/event.rs: OutputName made visible to the server module.
+- tools/check-oversized-placement.sh [OUTPUT] [GEOMETRY]: on-device check
+  (exit 0 PASS / 1 FAIL / 2 could not run). Run it after deploying, with the cursor
+  on each monitor in turn (HDMI-A-3, DP-2, DP-4).
+
+Tests: cargo test -> 173 unit + 48 integration passed, 0 failed.
+  New/updated: geometry::{fitting_request_keeps_its_output (a),
+  non_fitting_request_goes_to_primary (b), fallbacks_without_primary,
+  primary_selection}; server::tests::{non_fitting_request_clamped_into_primary_output,
+  non_fitting_toplevel_mapped_into_primary_output}; the existing
+  clamp_ignores_state_driven_geometry (c) still passes.
+  cargo fmt --check clean; clippy: same 8 errors as the base commit (none new).
+Optional deploy setting: XWAYLAND_SATELLITE_PRIMARY_OUTPUT=DP-4 in the session env
+(the gdm session line already sets XWAYLAND_SATELLITE_BASE_SCALE).
