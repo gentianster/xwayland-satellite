@@ -138,6 +138,10 @@ struct WindowData {
     attrs: WindowAttributes,
     output_offset: WindowOutputOffset,
     activation_token: Option<String>,
+    /// Whether the window's current size was produced by the geometry clamp
+    /// rather than requested by the client. A clamped size can equal an
+    /// output's size exactly, which must not trip the fullscreen heuristic.
+    size_clamped: bool,
 }
 
 impl WindowData {
@@ -152,6 +156,7 @@ impl WindowData {
             },
             output_offset: WindowOutputOffset::default(),
             activation_token,
+            size_clamped: false,
         }
     }
 
@@ -1552,7 +1557,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
     /// Mapped toplevels only have their size clamped, since their position is
     /// the compositor's.
     pub fn clamp_configure_request(
-        &self,
+        &mut self,
         window: x::Window,
         x: Option<i16>,
         y: Option<i16>,
@@ -1583,6 +1588,12 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         if mapped {
             clamped.x = req.x;
             clamped.y = req.y;
+        }
+        let size_clamped = (clamped.width, clamped.height) != (req.width, req.height);
+        if (width.is_some() || height.is_some() || size_clamped)
+            && let Ok(mut win) = self.world.get::<&mut WindowData>(entity)
+        {
+            win.size_clamped = size_clamped;
         }
         Some((current, clamped))
     }
@@ -2065,13 +2076,20 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             }
             splash = window_data.attrs.role == WindowRole::Splash;
 
-            let (width, height) = (window_data.attrs.dims.width, window_data.attrs.dims.height);
-            for (_, dimensions) in self.world.query::<&OutputDimensions>().iter() {
-                if dimensions.width == width as i32 && dimensions.height == height as i32 {
-                    fullscreen = true;
-                    popup_for = None;
-                    break;
-                }
+            // Compare in X11 root coordinates, the space the client sized its
+            // window in: with compositor scaling an output's raw mode size
+            // (3440x1440 for a scale 1 output under base scale 1.5) is not
+            // what xrandr advertises (5160x2160).
+            let outputs = self
+                .output_work_areas()
+                .into_iter()
+                .map(|(_, r)| r)
+                .collect::<Vec<_>>();
+            if !window_data.size_clamped
+                && geometry::looks_fullscreen(window_data.attrs.dims.into(), &outputs)
+            {
+                fullscreen = true;
+                popup_for = None;
             }
         }
 

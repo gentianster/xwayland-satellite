@@ -1673,7 +1673,7 @@ fn non_fitting_request_clamped_into_primary_output() {
     let win = Window::new(1);
     unmapped_window(&mut f, win);
 
-    let clamp = |f: &TestFixture<FakeXConnection>, x, y, w, h| {
+    let clamp = |f: &mut TestFixture<FakeXConnection>, x, y, w, h| {
         f.satellite
             .clamp_configure_request(win, Some(x), Some(y), Some(w), Some(h))
             .unwrap()
@@ -1687,19 +1687,22 @@ fn non_fitting_request_clamped_into_primary_output() {
     };
 
     // Top-left on WL-1, overflowing it: lands fully inside WL-2.
-    assert_eq!(clamp(&f, 0, 500, 1500, 800), dims(0, 1000, 1500, 800));
+    assert_eq!(clamp(&mut f, 0, 500, 1500, 800), dims(0, 1000, 1500, 800));
     // Larger than everything: WL-2's whole area.
-    assert_eq!(clamp(&f, 0, 0, 5160, 2160), dims(0, 1000, 2000, 1000));
+    assert_eq!(clamp(&mut f, 0, 0, 5160, 2160), dims(0, 1000, 2000, 1000));
     // Fitting requests keep their output, primary or not.
-    assert_eq!(clamp(&f, 100, 100, 800, 600), dims(100, 100, 800, 600));
-    assert_eq!(clamp(&f, 900, 1200, 800, 600), dims(900, 1200, 800, 600));
+    assert_eq!(clamp(&mut f, 100, 100, 800, 600), dims(100, 100, 800, 600));
+    assert_eq!(
+        clamp(&mut f, 900, 1200, 800, 600),
+        dims(900, 1200, 800, 600)
+    );
 
     // Configured by name.
     f.satellite.set_primary_output_name(Some("WL-1".into()));
-    assert_eq!(clamp(&f, 0, 500, 1500, 800), dims(0, 200, 1000, 800));
+    assert_eq!(clamp(&mut f, 0, 500, 1500, 800), dims(0, 200, 1000, 800));
     // A name that is not connected falls back to the largest output.
     f.satellite.set_primary_output_name(Some("DP-4".into()));
-    assert_eq!(clamp(&f, 0, 500, 1500, 800), dims(0, 1000, 1500, 800));
+    assert_eq!(clamp(&mut f, 0, 500, 1500, 800), dims(0, 1000, 1500, 800));
 }
 
 /// The same rule on initial map. The X window is clamped before the toplevel

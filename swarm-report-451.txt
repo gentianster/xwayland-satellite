@@ -1,0 +1,78 @@
+Task #451 worker report (claude)
+Branch: swarm/task-451
+PR: none created (spec did not request one)
+
+FINDINGS (live gebuntu session, deployed satellite = pin 19e932f / PR #5)
+
+1. The control experiment is not an 800x600 pixel request. For xterm, -geometry
+   WxH is in character cells: "800x600" = 800 cols x 600 rows = 4804x7804 px
+   (6x13 font + 4 px base). The "4804" width is xterm's own request, not a
+   conversion bug. Pixel requests pass through untouched on the deployed build:
+     xmessage -geometry 800x600+100+100  -> 801x600 (xmessage's own width)
+     xterm    -geometry 80x24+100+100    -> 484x316 (= 80x24 cells)
+   Measured result 4804x2160 @ (178,1103), explained step by step:
+   satellite clamped the height 7804 -> 2160 (DP-4 is 5160x2160 in X11 coords).
+   ShojiWM then centred the window (x = (5160-4804)/2 = 178; it ignores the X
+   position, see the task #449 report) and put it below its 23 px title bar
+   (y = 1080+23). As a result the bottom 23 px fall off DP-4. That is the
+   decoration-margin note from c31fb01, and is ShojiWM/SSD territory.
+
+2. A real mixed-scale coordinate bug in satellite (fixed here). When an X11
+   window maps without _NET_WM_STATE, satellite checks whether it is "sized
+   like an output" and if so requests fullscreen. That check compared the X11
+   window size with each output's RAW MODE size (DP-4 3440x1440, DP-2 3840x2160,
+   HDMI-A-3 1920x1080), not with its X11 rect (5160x2160 / 3840x2160 /
+   1920x1080 at base scale 1.5). On top of that, it also fired on sizes the
+   PR #5 clamp had produced. Reproduced live today: `xterm -geometry
+   800x600+100+100` came up as _NET_WM_STATE_FULLSCREEN 5160x2160 (or 3840x2160
+   on DP-2). The pre-map ConfigureRequest clamp had shrunk it to exactly
+   3840x2160, which matched DP-2's raw mode size.
+
+FIX
+- geometry.rs: new looks_fullscreen(req, outputs). It works in X11 root
+  coordinates and matches only when the window is exactly an output's size AND
+  sits on that output's origin or at the root origin (0,0) (games that never
+  position their window). Resolve's 5160x2160+0+1103 is therefore not fullscreen.
+- mod.rs: create_role_window uses output_work_areas() (the X11 rects the clamp
+  already uses) instead of the raw OutputDimensions width/height.
+  WindowData.size_clamped records whether the last ConfigureRequest size was
+  changed by the clamp, and clamped sizes never trip the heuristic.
+  clamp_configure_request now takes &mut self, to record that flag.
+- No change to the clamp rules (PR #5 / #449) or to the _NET_WM_STATE path
+  (PR #4).
+
+TESTS (cargo test: 179 unit + 48 integration passed, 0 failed; integration
+tests need XDG_RUNTIME_DIR set. cargo fmt --check clean. clippy: same 8 errors
+as the base commit, none new)
+- geometry::fullscreen_heuristic_uses_x11_rects (unit, live gebuntu rects)
+- server::tests::scaling (three-output mixed-scale fixture, base 1.5):
+  mixed_scale_x11_rects: the fixture's X11 rects equal gebuntu's xrandr
+  (a) ordinary_request_keeps_its_size_on_mixed_layout: 800x600+100+100 keeps
+      800x600, not fullscreen; fitting requests on every output pass through
+  (b) fullscreen_heuristic_uses_x11_coordinates_on_mixed_layout: 3440x1440 is
+      normal; output X11 rects on their origin, or at 0,0, are fullscreen
+      restored_output_sized_geometry_is_not_fullscreen: 5160x2160+0+1103
+      clamped_request_is_not_fullscreen: 9000x9000 and xterm's 4804x7804, also
+      when clamped to exactly DP-2's rect
+  Checked that the old heuristic, and ignoring size_clamped, each make a test
+  fail.
+  (c) All PR #4 / PR #5 / #449 tests still pass.
+
+NOT DONE / NEEDS GEN
+- Deploy: the ShojiWM pin (src/shojiwm_lib/Cargo.toml, currently 19e932f) must
+  be bumped to this branch once it is merged, and shoji_wm rebuilt and
+  reinstalled. Not done (deploying needs sudo and a session restart).
+- On-device check after deploying (spec item 3). Use cell units for xterm:
+    xterm -geometry 80x24+100+100      -> 484x316, normal (not fullscreen)
+    xterm -geometry 800x600+100+100    -> NOT fullscreen; 4804x2160 (clamped)
+    xmessage -geometry 800x600+100+100 x -> 800x600, normal
+  Check with: xprop -id <win> _NET_WM_STATE; xwininfo -id <win>
+- Spec item 1 says the requested POSITION should be honoured. Satellite cannot
+  satisfy that part: ShojiWM centres new floating windows on its current monitor
+  and ignores the X position (memory / task #449). A requested position needs a
+  ShojiWM-side policy change.
+- Resolve "title bar grabbable": satellite now hands ShojiWM a 5160x2160
+  normal window on DP-4. ShojiWM's 23 px SSD title bar pushes the bottom edge
+  off-screen, and on non-DP-4 monitors ShojiWM does not constrain floating
+  windows at all. Both are ShojiWM-side (constrainSteampunkFloating only runs
+  on DP-4).

@@ -134,6 +134,20 @@ pub(crate) fn select_work_area(
         .or_else(|| outputs.first().copied())
 }
 
+/// The fullscreen heuristic for a newly mapped window that sets no
+/// `_NET_WM_STATE`: games often just create a window the size of an output.
+/// `req` and `outputs` are in X11 root coordinates. The window must be exactly
+/// an output's size and sit either on that output's origin or at the root
+/// origin (clients that never position their window). A restored floating
+/// geometry that merely happens to be output-sized but lies elsewhere, such
+/// as Resolve's 5160x2160+0+1103, stays a normal window.
+pub(crate) fn looks_fullscreen(req: Rect, outputs: &[Rect]) -> bool {
+    outputs.iter().any(|o| {
+        (o.width, o.height) == (req.width, req.height)
+            && ((o.x, o.y) == (req.x, req.y) || (req.x, req.y) == (0, 0))
+    })
+}
+
 /// Picks the primary output among `outputs` (name, rect): the one named
 /// `configured` if given and present, else the largest one (the first in
 /// order on ties).
@@ -314,6 +328,28 @@ mod tests {
         let b = rect(100, 0, 100, 100);
         assert_eq!(select_primary(None, [(None, a), (None, b)]), Some(a));
         assert_eq!(select_primary(Some("DP-4"), []), None);
+    }
+
+    #[test]
+    fn fullscreen_heuristic_uses_x11_rects() {
+        // Output-sized windows on the output's origin or the root origin.
+        assert!(looks_fullscreen(DP4, &LIVE));
+        assert!(looks_fullscreen(DP2, &LIVE));
+        assert!(looks_fullscreen(HDMI, &LIVE));
+        assert!(looks_fullscreen(rect(0, 0, 5160, 2160), &LIVE));
+        assert!(looks_fullscreen(rect(0, 0, 3840, 2160), &LIVE));
+        // DP-4's raw mode size (3440x1440, scale 1 under base scale 1.5) is
+        // not an output size in X11 coordinates.
+        assert!(!looks_fullscreen(rect(0, 1080, 3440, 1440), &LIVE));
+        assert!(!looks_fullscreen(rect(0, 0, 3440, 1440), &LIVE));
+        // Output-sized but placed elsewhere: Resolve's restored geometry, and
+        // a 1920x1080 window on DP-4.
+        assert!(!looks_fullscreen(rect(0, 1103, 5160, 2160), &LIVE));
+        assert!(!looks_fullscreen(rect(100, 1200, 1920, 1080), &LIVE));
+        // Ordinary windows.
+        assert!(!looks_fullscreen(rect(100, 100, 800, 600), &LIVE));
+        assert!(!looks_fullscreen(rect(100, 100, 4804, 7804), &LIVE));
+        assert!(!looks_fullscreen(DP4, &[]));
     }
 
     #[test]
