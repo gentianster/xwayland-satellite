@@ -1,5 +1,6 @@
 Task #452: Fix fullscreen-at-map coordinate bug under mixed scale
 Branch: swarm/task-452
+PR: https://github.com/gentianster/xwayland-satellite/pull/6
 Implementer: agy (adopting reference implementation 5d48a38 from swarm/task-451)
 
 Summary:
