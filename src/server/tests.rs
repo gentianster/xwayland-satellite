@@ -1489,6 +1489,191 @@ fn maximized() {
     check(SetState::Toggle, false);
 }
 
+/// Map an unmanaged toplevel with `dims` (outputs are 1000x1000 in testwl),
+/// configure it with a client-chosen size, and return its X11 geometry.
+fn map_with_dims(
+    f: &mut TestFixture<FakeXConnection>,
+    comp: &Compositor,
+    win: Window,
+    dims: WindowDims,
+) -> testwl::SurfaceId {
+    let (buffer, surface) = comp.create_surface();
+    f.new_window(
+        win,
+        false,
+        WindowData {
+            mapped: true,
+            dims,
+            fullscreen: false,
+            maximized: false,
+        },
+    );
+    f.map_window(comp, win, &surface.obj, &buffer);
+    f.run();
+    let id = f.check_new_surface();
+    // 0x0: the client picks its own size, as compositors do for floating windows.
+    f.testwl
+        .configure_toplevel(id, 0, 0, vec![xdg_toplevel::State::Activated]);
+    f.run();
+    f.run();
+    id
+}
+
+/// A client restoring a geometry larger than its output (Resolve restoring the
+/// whole X root, 5160x2160) gets shrunk to the output on map, without being
+/// turned into a fullscreen window.
+#[test]
+fn oversized_toplevel_clamped_on_map() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    f.new_output(0, 0);
+    f.run();
+    f.run();
+    let win = Window::new(1);
+    let id = map_with_dims(
+        &mut f,
+        &comp,
+        win,
+        WindowDims {
+            x: 0,
+            y: -300,
+            width: 5160,
+            height: 2160,
+        },
+    );
+
+    assert_eq!(
+        f.connection().window(win).dims,
+        WindowDims {
+            x: 0,
+            y: 0,
+            width: 1000,
+            height: 1000
+        }
+    );
+    let states = &f.testwl.get_surface_data(id).unwrap().toplevel().states;
+    assert!(!states.contains(&xdg_toplevel::State::Fullscreen));
+    assert!(!f.connection().window(win).fullscreen);
+}
+
+/// A request that already fits its output is not touched.
+#[test]
+fn fitting_toplevel_not_clamped() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    f.new_output(0, 0);
+    f.run();
+    f.run();
+    let win = Window::new(1);
+    let dims = WindowDims {
+        x: 0,
+        y: 0,
+        width: 640,
+        height: 480,
+    };
+    map_with_dims(&mut f, &comp, win, dims);
+    assert_eq!(f.connection().window(win).dims, dims);
+    assert_eq!(
+        f.satellite
+            .clamp_configure_request(win, None, None, Some(800), Some(600))
+            .map(|(_, clamped)| (clamped.width, clamped.height)),
+        Some((800, 600))
+    );
+}
+
+/// ConfigureRequests are clamped: before mapping in size and position, after
+/// mapping in size only (the compositor owns the position).
+#[test]
+fn configure_request_clamped() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    f.new_output(0, 0);
+    f.run();
+    f.run();
+
+    let unmapped = Window::new(1);
+    let dims = WindowDims {
+        x: 10,
+        y: 10,
+        width: 100,
+        height: 100,
+    };
+    f.new_window(
+        unmapped,
+        false,
+        WindowData {
+            mapped: false,
+            dims,
+            fullscreen: false,
+            maximized: false,
+        },
+    );
+    let (current, clamped) = f
+        .satellite
+        .clamp_configure_request(unmapped, Some(500), Some(-200), Some(800), None)
+        .unwrap();
+    assert_eq!(current, dims);
+    assert_eq!(
+        clamped,
+        WindowDims {
+            x: 200,
+            y: 0,
+            width: 800,
+            height: 100
+        }
+    );
+
+    let mapped = Window::new(2);
+    f.create_toplevel(&comp, mapped);
+    let (current, clamped) = f
+        .satellite
+        .clamp_configure_request(mapped, Some(-50), Some(-50), Some(5160), Some(2160))
+        .unwrap();
+    assert_eq!((clamped.x, clamped.y), (-50, -50));
+    assert_eq!((clamped.width, clamped.height), (1000, 1000));
+    assert_eq!(current.width, 100);
+}
+
+/// Maximize/fullscreen are _NET_WM_STATE driven; the clamp keeps out of them.
+#[test]
+fn clamp_ignores_state_driven_geometry() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    f.new_output(0, 0);
+    f.run();
+    f.run();
+    let win = Window::new(1);
+    f.create_toplevel(&comp, win);
+
+    f.satellite.set_maximized(win, SetState::Add);
+    f.run();
+    f.run();
+    assert!(f.connection().window(win).maximized);
+    assert!(
+        f.satellite
+            .clamp_configure_request(win, None, None, Some(5160), Some(2160))
+            .is_none()
+    );
+
+    f.satellite.set_maximized(win, SetState::Remove);
+    f.run();
+    f.run();
+    f.satellite.set_fullscreen(win, SetState::Add);
+    f.run();
+    f.run();
+    assert!(f.connection().window(win).fullscreen);
+    assert!(
+        f.satellite
+            .clamp_configure_request(win, None, None, Some(5160), Some(2160))
+            .is_none()
+    );
+
+    f.satellite.set_fullscreen(win, SetState::Remove);
+    f.run();
+    f.run();
+    assert!(
+        f.satellite
+            .clamp_configure_request(win, None, None, Some(5160), Some(2160))
+            .is_some()
+    );
+}
+
 /// A client may write MAXIMIZED/FULLSCREEN into _NET_WM_STATE itself before mapping
 /// (Qt does when restoring a saved window state). If the compositor doesn't actually
 /// put the toplevel in those states, the first configure has to clear them - otherwise
@@ -2261,6 +2446,8 @@ fn output_offset_surface_positioning() {
     let (mut f, comp) = TestFixture::new_with_compositor();
 
     f.new_output(0, 0);
+    f.run();
+    f.run();
     let (_, output) = f.new_output(500, 100);
     f.run();
 
@@ -2334,6 +2521,8 @@ fn output_offset_surface_positioning() {
 fn output_offset_xdg_override() {
     let (mut f, comp) = TestFixture::new_with_compositor();
     f.new_output(0, 0);
+    f.run();
+    f.run();
     f.run();
 
     let (output_obj, output) = f.new_output(500, 100);
@@ -4151,6 +4340,8 @@ fn unscaled_cursor_is_left_alone() {
         TestObject::<WlPointer>::from_request(&comp.seat.obj, wl_seat::Request::GetPointer {});
     f.new_output(0, 0);
     f.run();
+    f.run();
+    f.run();
 
     comp.set_cursor(&pointer, 48, 48, (10, 21));
     f.run();
@@ -4202,6 +4393,8 @@ mod cursor_shapes {
         let pointer =
             TestObject::<WlPointer>::from_request(&comp.seat.obj, wl_seat::Request::GetPointer {});
         f.new_output(0, 0);
+        f.run();
+        f.run();
         f.run();
         (f, comp, pointer)
     }
@@ -4702,6 +4895,8 @@ fn popup_coordinate_replay_keeps_parent_space_across_output_enter() {
 fn popup_coordinate_replay_preserves_nonzero_parent_origin() {
     let (mut f, comp) = TestFixture::new_with_compositor();
     f.new_output(0, 0);
+    f.run();
+    f.run();
     let (_, output) = f.new_output(500, 100);
     let root = Window::new(1);
     let (_, root_id) = f.create_toplevel(&comp, root);
@@ -4729,6 +4924,8 @@ fn popup_coordinates_signed_nested_parent_scale_and_output_relocation() {
     let mut f = TestFixture::new_pre_connect(|wl| wl.enable_fractional_scale());
     let comp = f.compositor();
     f.new_output(0, 0);
+    f.run();
+    f.run();
     let (_, output) = f.new_output(500, 100);
     let root = Window::new(1);
     let (_, root_id) = f.create_toplevel(&comp, root);
@@ -4841,6 +5038,8 @@ fn popup_coordinates_parent_move_when_child_is_on_another_output() {
     let mut f = TestFixture::new_pre_connect(|wl| wl.enable_fractional_scale());
     let comp = f.compositor();
     f.new_output(0, 0);
+    f.run();
+    f.run();
     let (_, left) = f.new_output(500, 100);
     let (_, right) = f.new_output(1500, 100);
     let root = Window::new(1);
@@ -4904,6 +5103,8 @@ fn popup_coordinates_parent_move_when_child_is_on_another_output() {
 fn popup_coordinates_output_move_and_configure_in_one_dispatch() {
     let (mut f, comp) = TestFixture::new_with_compositor();
     f.new_output(0, 0);
+    f.run();
+    f.run();
     let (_, output) = f.new_output(500, 100);
     let root = Window::new(1);
     let (_, root_id) = f.create_toplevel(&comp, root);

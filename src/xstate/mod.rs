@@ -594,20 +594,45 @@ impl XState {
 
                     let mut list = Vec::new();
                     let mask = e.value_mask();
+                    let has = |m| mask.contains(m);
+                    let (mut x, mut y, mut width, mut height) = (
+                        has(x::ConfigWindowMask::X).then(|| e.x()),
+                        has(x::ConfigWindowMask::Y).then(|| e.y()),
+                        has(x::ConfigWindowMask::WIDTH).then(|| e.width()),
+                        has(x::ConfigWindowMask::HEIGHT).then(|| e.height()),
+                    );
+                    // Keep restored geometries that do not fit the output (and
+                    // would hide the title bar off screen) inside its work area.
+                    let geometry_requested =
+                        x.is_some() || y.is_some() || width.is_some() || height.is_some();
+                    if geometry_requested
+                        && let Some((current, clamped)) =
+                            server_state.clamp_configure_request(e.window(), x, y, width, height)
+                    {
+                        fn fix<T: PartialEq>(field: &mut Option<T>, current: T, clamped: T) {
+                            if field.is_some() || current != clamped {
+                                *field = Some(clamped);
+                            }
+                        }
+                        fix(&mut x, current.x, clamped.x);
+                        fix(&mut y, current.y, clamped.y);
+                        fix(&mut width, current.width, clamped.width);
+                        fix(&mut height, current.height, clamped.height);
+                    }
 
                     if server_state.can_change_position(e.window()) {
-                        if mask.contains(x::ConfigWindowMask::X) {
-                            list.push(x::ConfigWindow::X(e.x().into()));
+                        if let Some(x) = x {
+                            list.push(x::ConfigWindow::X(x.into()));
                         }
-                        if mask.contains(x::ConfigWindowMask::Y) {
-                            list.push(x::ConfigWindow::Y(e.y().into()));
+                        if let Some(y) = y {
+                            list.push(x::ConfigWindow::Y(y.into()));
                         }
                     }
-                    if mask.contains(x::ConfigWindowMask::WIDTH) {
-                        list.push(x::ConfigWindow::Width(e.width().into()));
+                    if let Some(width) = width {
+                        list.push(x::ConfigWindow::Width(width.into()));
                     }
-                    if mask.contains(x::ConfigWindowMask::HEIGHT) {
-                        list.push(x::ConfigWindow::Height(e.height().into()));
+                    if let Some(height) = height {
+                        list.push(x::ConfigWindow::Height(height.into()));
                     }
 
                     unwrap_or_skip_bad_window_cont!(self.connection.send_and_check_request(

@@ -1,0 +1,38 @@
+Task #446 worker report (claude)
+Branch: swarm/task-446
+PR: none created (spec did not request one)
+
+Finding: the spec for #446 (xwayland-satellite geometry clamp, Resolve 5160x2160 root fix)
+matches task #445, which was already implemented in commit c9fdfc4. That commit is in this
+branch's history. No new code changes were needed; see swarm-report-445.txt for the design.
+
+How each requirement is met by c9fdfc4:
+1. Size clamp: src/server/geometry.rs clamp_to_work_area shrinks w/h to the output's area.
+2. Position clamp: the same function translates the window fully inside, so the top edge
+   (title row) is always inside the area.
+3. Passthrough: requests that already fit come back unchanged, and ConfigureRequest gets
+   no new fields unless the clamp changed something.
+4. State path left alone: maximized/fullscreen toplevels and the fullscreen-by-output-size
+   heuristic skip the clamp, so the _NET_WM_STATE handling from PR #4 is preserved.
+5. Output choice: the output that contains the requested position, else the current
+   output, else the one it overlaps most, else the first output.
+
+Re-verified on this branch (2026-12-31): cargo test -> 169 unit + 48 integration passed,
+0 failed. This includes geometry.rs unit tests (a) shrink, (b) translate, (c) passthrough,
+and server tests oversized_toplevel_clamped_on_map, fitting_toplevel_not_clamped,
+configure_request_clamped, clamp_ignores_state_driven_geometry (d).
+
+Waiting on Gen (human gate): on-device check. Merge, bump the xwayland-satellite rev in
+ShojiWM, rebuild, launch Resolve, confirm the whole window is on the main display and the
+title row can be grabbed, then quit and relaunch to confirm it is still correct.
+Caveat (same as #445): the work area is the output's logical size. The compositor's SSD
+band sits outside the X window, so if it still covers the title row on device, a follow-up
+could subtract a decoration margin or use configure_bounds.
+Note: #445 is CANCELLED and #446 replaces it. Implementation task #447 (agy) is held by the design gate. Its work is already done on this branch (c9fdfc4), so #447 only needs to review or reuse it, not redo it.
+
+Attempt 2 (review fixes):
+- Added the spec itself as spec-geometry-clamp-2026-12-31.md (task spec text, canonical) and
+  sealed it as an artifact alongside this report.
+- Added a note to requirement 2 and the acceptance criteria: the clamp works on the X window
+  rectangle. If the SSD decoration band still hides the title row on device, #447 should
+  account for the decoration margin (configure_bounds or subtract the margin from the work area).

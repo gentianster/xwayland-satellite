@@ -1408,6 +1408,48 @@ impl Default for OutputDimensions {
 }
 
 impl OutputDimensions {
+    /// This output's rectangle in X11 root coordinates, as advertised to X11
+    /// clients. `actual_scale` is the output's own scale factor, only used
+    /// with common scaling when no logical size was reported.
+    pub(super) fn x11_rect(
+        &self,
+        global_output_offset: &GlobalOutputOffset,
+        scaling_enabled: bool,
+        base_scale: f64,
+        actual_scale: f64,
+    ) -> Option<super::geometry::Rect> {
+        let (w, h) = if self.rotated_90 {
+            (self.height, self.width)
+        } else {
+            (self.width, self.height)
+        };
+        let base = if scaling_enabled { base_scale } else { 1.0 };
+        let (width, height) = if scaling_enabled {
+            let (lw, lh) = self.logical_size.unwrap_or((
+                (w as f64 / actual_scale).round() as i32,
+                (h as f64 / actual_scale).round() as i32,
+            ));
+            if lw <= 0 || lh <= 0 {
+                return None;
+            }
+            (
+                (lw as f64 * base).round().max(1.0) as i32,
+                (lh as f64 * base).round().max(1.0) as i32,
+            )
+        } else {
+            (w, h)
+        };
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        Some(super::geometry::Rect {
+            x: ((self.x - global_output_offset.x.value) as f64 * base).round() as i32,
+            y: ((self.y - global_output_offset.y.value) as f64 * base).round() as i32,
+            width,
+            height,
+        })
+    }
+
     fn fractional_scale(&self) -> Option<f64> {
         let (logical_width, logical_height) = self.logical_size?;
         if self.width <= 0 || self.height <= 0 || logical_width <= 0 || logical_height <= 0 {
@@ -1572,24 +1614,15 @@ pub(super) fn refresh_scaled_outputs<C: XConnection>(state: &mut ServerState<C>)
             .get::<&OutputScaleFactor>(entity)
             .map(|s| s.get())
             .unwrap_or(1.0);
-        let (width, height) = d.logical_size.unwrap_or_else(|| {
-            let (w, h) = if d.rotated_90 {
-                (d.height, d.width)
-            } else {
-                (d.width, d.height)
-            };
-            (
-                (w as f64 / actual).round() as i32,
-                (h as f64 / actual).round() as i32,
-            )
-        });
-        if width <= 0 || height <= 0 {
+        let Some(super::geometry::Rect {
+            x,
+            y,
+            width: w,
+            height: h,
+        }) = d.x11_rect(&offset, true, base, actual)
+        else {
             continue;
-        }
-        let x = ((d.x - offset.x.value) as f64 * base).round() as i32;
-        let y = ((d.y - offset.y.value) as f64 * base).round() as i32;
-        let w = (width as f64 * base).round().max(1.0) as i32;
-        let h = (height as f64 * base).round().max(1.0) as i32;
+        };
         let output = state.world.get::<&WlOutput>(entity).unwrap();
         if let Some(g) = &d.geometry {
             output.geometry(

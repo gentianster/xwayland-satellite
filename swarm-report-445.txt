@@ -1,0 +1,40 @@
+Task #445 worker report (claude)
+Branch: swarm/task-445
+PR: none created (spec did not request one)
+
+Summary: clamp client-requested X11 toplevel geometry to its output's work area
+(root cause of DaVinci Resolve reappearing at 5160x2160 / (0,1103) on every launch).
+
+Changes:
+- src/server/geometry.rs (new): pure `clamp_to_work_area(req, work)` — shrinks w/h to the
+  work area, then translates so the window lies fully inside (top edge / title row always
+  inside); fitting requests are returned unchanged. `select_work_area` picks the output
+  containing the requested position, else the window's current output (OnOutput), else the
+  most-overlapping output, else the first output.
+- src/server/event.rs: `OutputDimensions::x11_rect` — output rect in X11 root coordinates
+  (handles common-scaling and non-scaled modes, rotation); refresh_scaled_outputs reuses it.
+- src/server/mod.rs:
+  * initial map (`create_role_window`): toplevels that are not fullscreen-by-heuristic get
+    attrs.dims clamped; the X window is resized via the existing PendingSurfaceState sync.
+    The output-size fullscreen heuristic still runs on the unclamped request first.
+  * `clamp_configure_request`: used by ConfigureRequest. Skips unknown, override-redirect and
+    popup windows, and toplevels the compositor reports maximized/fullscreen (state path via
+    _NET_WM_STATE untouched, PR #4 semantics preserved). Unmapped: size+position clamped;
+    mapped: size only (position is the compositor's).
+- src/xstate/mod.rs: ConfigureRequest handler applies the clamp; unrequested fields are only
+  added to the ConfigureWindow when the clamp actually changes them, so fitting requests
+  produce exactly the same request as before.
+
+Tests (cargo test, XDG_RUNTIME_DIR set): 169 unit + 48 integration passed, 0 failed.
+New unit tests: geometry.rs (oversized shrink, overflow translate, fitting passthrough,
+output selection/fallbacks, empty work area) and server tests
+oversized_toplevel_clamped_on_map, fitting_toplevel_not_clamped, configure_request_clamped,
+clamp_ignores_state_driven_geometry (maximize & fullscreen not clamped).
+cargo fmt --check clean; clippy warnings unchanged (9, all pre-existing).
+
+Pending human gate (Gen): on-device check on gebuntu — merge, bump xwayland-satellite rev in
+ShojiWM, rebuild, launch Resolve, confirm title row visible/grabbable, quit and relaunch.
+Caveat: work area = output size as specified; compositor-side SSD (steampunk band) is outside
+the X window, so a window clamped to exactly the output size may still need ShojiWM's own
+placement to keep its SSD title on screen. If that shows up on device, a follow-up could
+subtract a decoration margin or honour configure_bounds.
