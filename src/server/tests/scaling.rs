@@ -969,6 +969,34 @@ fn map_on_mixed_layout(
     win: Window,
     dims: WindowDims,
 ) -> (bool, (u16, u16)) {
+    let mapped = map_with_hints(f, comp, win, dims, None);
+    assert!(
+        !mapped.states.contains(&xdg_toplevel::State::Maximized),
+        "{dims:?}"
+    );
+    (
+        mapped.states.contains(&xdg_toplevel::State::Fullscreen),
+        mapped.size,
+    )
+}
+
+struct Mapped {
+    /// The states satellite requested before the first configure.
+    states: Vec<xdg_toplevel::State>,
+    min_size: Option<testwl::Vec2>,
+    /// X11 size after a floating (0x0, no states) configure.
+    size: (u16, u16),
+}
+
+/// Like [`map_on_mixed_layout`], with WM_NORMAL_HINTS set before mapping (as
+/// Qt does) and the requested states and min size reported.
+fn map_with_hints(
+    f: &mut TestFixture<FakeXConnection>,
+    comp: &Compositor,
+    win: Window,
+    dims: WindowDims,
+    hints: Option<crate::xstate::WmNormalHints>,
+) -> Mapped {
     let (buffer, surface) = comp.create_surface();
     f.new_window(
         win,
@@ -980,24 +1008,27 @@ fn map_on_mixed_layout(
             maximized: false,
         },
     );
+    if let Some(hints) = hints {
+        f.satellite.set_size_hints(win, hints);
+    }
     f.map_window(comp, win, &surface.obj, &buffer);
     f.run();
     let id = f.check_new_surface();
     // Read the requested states before the configure below replaces them.
-    let fullscreen = f
-        .testwl
-        .get_surface_data(id)
-        .unwrap()
-        .toplevel()
-        .states
-        .contains(&xdg_toplevel::State::Fullscreen);
+    let toplevel = f.testwl.get_surface_data(id).unwrap().toplevel();
+    let states = toplevel.states.clone();
+    let min_size = toplevel.min_size;
     // 0x0: the client picks its own size, as compositors do for floating windows.
     f.testwl
         .configure_toplevel(id, 0, 0, vec![xdg_toplevel::State::Activated]);
     f.run();
     f.run();
     let dims = f.connection().window(win).dims;
-    (fullscreen, (dims.width, dims.height))
+    Mapped {
+        states,
+        min_size,
+        size: (dims.width, dims.height),
+    }
 }
 
 fn dims(x: i16, y: i16, width: u16, height: u16) -> WindowDims {
@@ -1079,14 +1110,111 @@ fn fullscreen_heuristic_uses_x11_coordinates_on_mixed_layout() {
 }
 
 /// Resolve's restored 5160x2160+0+1103 is DP-4-sized but not on DP-4's
-/// origin: a normal window, clamped into DP-4.
+/// origin: not fullscreen. The clamp moves it onto exactly DP-4's rect, so it
+/// is mapped maximized (a floating output-sized window would have its bottom
+/// edge pushed off DP-4 by the title bar).
 #[test]
 fn restored_output_sized_geometry_is_not_fullscreen() {
     let (mut f, comp, _) = three_outputs(Some(1.5));
-    let (fullscreen, got) =
-        map_on_mixed_layout(&mut f, &comp, Window::new(1), dims(0, 1103, 5160, 2160));
-    assert!(!fullscreen);
-    assert_eq!(got, (5160, 2160));
+    let mapped = map_with_hints(
+        &mut f,
+        &comp,
+        Window::new(1),
+        dims(0, 1103, 5160, 2160),
+        None,
+    );
+    assert!(!mapped.states.contains(&xdg_toplevel::State::Fullscreen));
+    assert!(mapped.states.contains(&xdg_toplevel::State::Maximized));
+}
+
+/// Task #454, measured on gebuntu: Resolve maps with WM_NORMAL_HINTS
+/// USPosition 0,1080 / USSize 5160x2160 / min 2690x1520 — exactly DP-4's X11
+/// rect, so the request is correct X11 data, not a mistranslation. As a
+/// resizable application window it is mapped maximized, not fullscreen.
+#[test]
+fn resolve_request_is_maximized_not_fullscreen() {
+    let (mut f, comp, _) = three_outputs(Some(1.5));
+    let hints = crate::xstate::WmNormalHints {
+        min_size: Some(crate::xstate::WinSize {
+            width: 2690,
+            height: 1520,
+        }),
+        max_size: None,
+    };
+    let mapped = map_with_hints(
+        &mut f,
+        &comp,
+        Window::new(1),
+        dims(0, 1080, 5160, 2160),
+        Some(hints),
+    );
+    assert!(!mapped.states.contains(&xdg_toplevel::State::Fullscreen));
+    assert!(mapped.states.contains(&xdg_toplevel::State::Maximized));
+}
+
+/// Task #454: a compositor echoing the logical size satellite advertised
+/// (ceil(800 / 1.5) = 534) must not grow the X window to 801 px. Measured on
+/// gebuntu before the fix: an 800x600 request became 801x600.
+#[test]
+fn echoed_logical_size_keeps_x11_size() {
+    let (mut f, comp, _) = three_outputs(Some(1.5));
+    let win = Window::new(1);
+    let (buffer, surface) = comp.create_surface();
+    f.new_window(
+        win,
+        false,
+        WindowData {
+            mapped: true,
+            dims: dims(300, 1300, 800, 600),
+            fullscreen: false,
+            maximized: false,
+        },
+    );
+    f.map_window(&comp, win, &surface.obj, &buffer);
+    f.run();
+    let id = f.check_new_surface();
+    f.testwl
+        .configure_toplevel(id, 534, 400, vec![xdg_toplevel::State::Activated]);
+    f.run();
+    f.run();
+    let d = f.connection().window(win).dims;
+    assert_eq!((d.width, d.height), (800, 600));
+    // A size the compositor really chose is still converted.
+    f.testwl
+        .configure_toplevel(id, 1000, 500, vec![xdg_toplevel::State::Activated]);
+    f.run();
+    f.run();
+    let d = f.connection().window(win).dims;
+    assert_eq!((d.width, d.height), (1500, 750));
+}
+
+/// Task #454: the size hints sent when the toplevel is created are converted
+/// from X11 pixels to logical ones, like later hint updates already were.
+/// Resolve's 2690x1520 X11 minimum was sent as a 2690x1520 logical minimum,
+/// taller than DP-4 (1440 logical), so the window could never fit DP-4.
+#[test]
+fn initial_size_hints_are_logical() {
+    let (mut f, comp, _) = three_outputs(Some(1.5));
+    let hints = crate::xstate::WmNormalHints {
+        min_size: Some(crate::xstate::WinSize {
+            width: 2690,
+            height: 1520,
+        }),
+        max_size: None,
+    };
+    let mapped = map_with_hints(
+        &mut f,
+        &comp,
+        Window::new(1),
+        dims(300, 1300, 3000, 1800),
+        Some(hints),
+    );
+    assert!(mapped.states.is_empty(), "{:?}", mapped.states);
+    // 2690 / 1.5 = 1793.3, 1520 / 1.5 = 1013.3, truncated like
+    // event::update_size_hints does.
+    let min = mapped.min_size.expect("min size");
+    assert_eq!((min.x, min.y), (1793, 1013));
+    assert_eq!(mapped.size, (3000, 1800));
 }
 
 /// A size the clamp produced never trips the fullscreen heuristic, even when

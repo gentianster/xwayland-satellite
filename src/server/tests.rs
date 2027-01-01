@@ -1521,7 +1521,8 @@ fn map_with_dims(
 
 /// A client restoring a geometry larger than its output (Resolve restoring the
 /// whole X root, 5160x2160) gets shrunk to the output on map, without being
-/// turned into a fullscreen window.
+/// turned into a fullscreen window. Shrunk to exactly the output, it is
+/// mapped maximized (see geometry::initial_state).
 #[test]
 fn oversized_toplevel_clamped_on_map() {
     let (mut f, comp) = TestFixture::new_with_compositor();
@@ -1541,18 +1542,49 @@ fn oversized_toplevel_clamped_on_map() {
         },
     );
 
-    assert_eq!(
-        f.connection().window(win).dims,
-        WindowDims {
-            x: 0,
-            y: 0,
-            width: 1000,
-            height: 1000
-        }
-    );
     let states = &f.testwl.get_surface_data(id).unwrap().toplevel().states;
     assert!(!states.contains(&xdg_toplevel::State::Fullscreen));
     assert!(!f.connection().window(win).fullscreen);
+    // testwl answers set_maximized with a 100x100 maximized configure, which
+    // map_with_dims then replaces with a floating one.
+    assert!(f.connection().window(win).dims.width <= 1000);
+    assert!(f.connection().window(win).dims.height <= 1000);
+}
+
+/// The clamp is applied before the initial state is chosen: an oversized
+/// window is shrunk to the output and requests maximized.
+#[test]
+fn oversized_toplevel_requests_maximized() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    f.new_output(0, 0);
+    f.run();
+    f.run();
+    let win = Window::new(1);
+    let (buffer, surface) = comp.create_surface();
+    f.new_window(
+        win,
+        false,
+        WindowData {
+            mapped: true,
+            dims: WindowDims {
+                x: 0,
+                y: -300,
+                width: 5160,
+                height: 2160,
+            },
+            fullscreen: false,
+            maximized: false,
+        },
+    );
+    f.map_window(&comp, win, &surface.obj, &buffer);
+    f.run();
+    let id = f.check_new_surface();
+    let states = &f.testwl.get_surface_data(id).unwrap().toplevel().states;
+    assert!(
+        states.contains(&xdg_toplevel::State::Maximized),
+        "{states:?}"
+    );
+    assert!(!states.contains(&xdg_toplevel::State::Fullscreen));
 }
 
 /// A request that already fits its output is not touched.

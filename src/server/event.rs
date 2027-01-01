@@ -363,8 +363,18 @@ impl SurfaceEvents {
                     (pending.y.max(0) as f64 * scale_factor.0) as i32 + window_data.output_offset.y,
                 )
             };
+            // Popups deliberately round up (their positioner size is the
+            // ceiling); only toplevels keep an echoed size.
+            let is_toplevel = matches!(role, SurfaceRole::Toplevel(_));
+            let to_x11 = |logical: i32, current: u16| {
+                if is_toplevel {
+                    logical_to_x11_len(logical, current, scale_factor.0)
+                } else {
+                    (logical as f64 * scale_factor.0) as u16
+                }
+            };
             let width = if pending.width > 0 {
-                (pending.width as f64 * scale_factor.0) as u16
+                to_x11(pending.width, window_data.attrs.dims.width)
             } else {
                 window_data.attrs.dims.width
             };
@@ -380,7 +390,7 @@ impl SurfaceEvents {
                             .max(DecorationsDataSatellite::TITLEBAR_HEIGHT);
                     }
                 }
-                (logical_height as f64 * scale_factor.0) as u16
+                to_x11(logical_height, window_data.attrs.dims.height)
             } else {
                 window_data.attrs.dims.height
             };
@@ -583,6 +593,19 @@ pub(super) fn update_surface_viewport(
         && let Some(data) = toplevel_data
     {
         update_size_hints(data, hints, scale_factor.0);
+    }
+}
+
+/// Converts a configured logical length back to X11 pixels. The surface is
+/// advertised to the compositor as `ceil(x11 / scale)` logical pixels (see
+/// [`update_surface_viewport`]), so a compositor echoing that size back must
+/// not grow the X window: 800 px at scale 1.5 is 534 logical, and 534 * 1.5
+/// would be 801.
+pub(super) fn logical_to_x11_len(logical: i32, current_x11: u16, scale: f64) -> u16 {
+    if logical == (current_x11 as f64 / scale).ceil() as i32 {
+        current_x11
+    } else {
+        (logical as f64 * scale) as u16
     }
 }
 

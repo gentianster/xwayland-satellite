@@ -138,10 +138,11 @@ struct WindowData {
     attrs: WindowAttributes,
     output_offset: WindowOutputOffset,
     activation_token: Option<String>,
-    /// Whether the window's current size was produced by the geometry clamp
-    /// rather than requested by the client. A clamped size can equal an
-    /// output's size exactly, which must not trip the fullscreen heuristic.
-    size_clamped: bool,
+    /// Whether the window's current geometry (size or position) was produced
+    /// by the geometry clamp rather than requested by the client. A clamped
+    /// geometry can equal an output's rect exactly, which must not trip the
+    /// fullscreen heuristic (see [`geometry::initial_state`]).
+    geometry_clamped: bool,
 }
 
 impl WindowData {
@@ -156,7 +157,7 @@ impl WindowData {
             },
             output_offset: WindowOutputOffset::default(),
             activation_token,
-            size_clamped: false,
+            geometry_clamped: false,
         }
     }
 
@@ -1589,11 +1590,8 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             clamped.x = req.x;
             clamped.y = req.y;
         }
-        let size_clamped = (clamped.width, clamped.height) != (req.width, req.height);
-        if (width.is_some() || height.is_some() || size_clamped)
-            && let Ok(mut win) = self.world.get::<&mut WindowData>(entity)
-        {
-            win.size_clamped = size_clamped;
+        if !mapped && let Ok(mut win) = self.world.get::<&mut WindowData>(entity) {
+            win.geometry_clamped = clamped != req;
         }
         Some((current, clamped))
     }
@@ -2031,6 +2029,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         let xdg_surface;
         let mut popup_for = None;
         let mut fullscreen = false;
+        let mut maximized = false;
         let splash;
 
         {
@@ -2075,33 +2074,56 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
                 }
             }
             splash = window_data.attrs.role == WindowRole::Splash;
+        }
 
-            // Compare in X11 root coordinates, the space the client sized its
-            // window in: with compositor scaling an output's raw mode size
-            // (3440x1440 for a scale 1 output under base scale 1.5) is not
-            // what xrandr advertises (5160x2160).
+        // Popups keep their geometry; only the game heuristic can turn one
+        // into a (fullscreen) toplevel, as before.
+        {
+            let is_popup = popup_for.is_some();
+            let (requested, clamped_before, resizable) = {
+                let win = self.world.get::<&WindowData>(entity).unwrap();
+                (
+                    win.attrs.dims,
+                    win.geometry_clamped,
+                    geometry::hints_allow_resize(win.attrs.size_hints.as_ref()),
+                )
+            };
+            let placed = if is_popup {
+                requested
+            } else {
+                self.clamp_to_output(entity, requested)
+            };
+            // Everything here is in X11 root coordinates, the space the
+            // client sized its window in: with compositor scaling an
+            // output's raw mode size (3440x1440 for a scale 1 output under
+            // base scale 1.5) is not what xrandr advertises (5160x2160).
             let outputs = self
                 .output_work_areas()
                 .into_iter()
                 .map(|(_, r)| r)
                 .collect::<Vec<_>>();
-            if !window_data.size_clamped
-                && geometry::looks_fullscreen(window_data.attrs.dims.into(), &outputs)
-            {
-                fullscreen = true;
-                popup_for = None;
+            let state = geometry::initial_state(
+                requested.into(),
+                placed.into(),
+                clamped_before,
+                resizable,
+                &outputs,
+            );
+            debug!("initial state of {window:?} at {requested:?} -> {placed:?}: {state:?}");
+            match state {
+                geometry::InitialState::Fullscreen => {
+                    fullscreen = true;
+                    popup_for = None;
+                }
+                geometry::InitialState::Maximized if !is_popup => maximized = true,
+                _ => {}
             }
-        }
-
-        if popup_for.is_none() && !fullscreen {
-            let dims = self.world.get::<&WindowData>(entity).unwrap().attrs.dims;
-            let clamped = self.clamp_to_output(entity, dims);
-            if clamped != dims {
+            if !fullscreen && placed != requested {
                 self.world
                     .get::<&mut WindowData>(entity)
                     .unwrap()
                     .attrs
-                    .dims = clamped;
+                    .dims = placed;
                 // Applied to the X window from attrs.dims on the next sync.
                 self.world
                     .insert_one(entity, PendingSurfaceState::default())
@@ -2113,7 +2135,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             let data = self.create_popup(entity, xdg_surface, parent);
             (SurfaceRole::Popup(Some(data)), false)
         } else {
-            let data = self.create_toplevel(entity, xdg_surface, fullscreen, splash);
+            let data = self.create_toplevel(entity, xdg_surface, fullscreen, maximized, splash);
             (SurfaceRole::Toplevel(Some(data)), true)
         };
 
@@ -2142,6 +2164,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         entity: Entity,
         xdg: XdgSurface,
         fullscreen: bool,
+        maximized: bool,
         splash: bool,
     ) -> ToplevelData {
         let window = self.world.get::<&WindowData>(entity).unwrap();
@@ -2151,23 +2174,29 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         );
 
         let toplevel = xdg.get_toplevel(&self.qh, entity);
-        if let Some(hints) = &window.attrs.size_hints {
-            if let Some(min) = &hints.min_size {
-                toplevel.set_min_size(min.width, min.height);
-            }
-            if let Some(max) = &hints.max_size {
-                toplevel.set_max_size(max.width, max.height);
-            }
-        }
-        // Application splash windows are usually startup displays, so reporting their dimensions
-        // as fixed has no downside. The upside is tiling Wayland compositors use fixed size as a
-        // heurisitc to display those windows on a seperate floating level.
-        // https://yalter.github.io/niri/Floating-Windows.html
-        if splash {
+        // Size hints are in X11 pixels; xdg_toplevel wants logical ones.
+        // The min/max size is sent after the decorations are known, below.
+        let size_hints = if splash {
+            // Application splash windows are usually startup displays, so reporting their dimensions
+            // as fixed has no downside. The upside is tiling Wayland compositors use fixed size as a
+            // heurisitc to display those windows on a seperate floating level.
+            // https://yalter.github.io/niri/Floating-Windows.html
             let dims = window.attrs.dims;
-            toplevel.set_min_size(dims.width.into(), dims.height.into());
-            toplevel.set_max_size(dims.width.into(), dims.height.into());
-        }
+            let size = crate::xstate::WinSize {
+                width: dims.width.into(),
+                height: dims.height.into(),
+            };
+            Some(WmNormalHints {
+                min_size: Some(size),
+                max_size: Some(size),
+            })
+        } else {
+            window.attrs.size_hints
+        };
+        let scale = self
+            .world
+            .get::<&SurfaceScaleFactor>(entity)
+            .map_or(1.0, |s| s.0);
 
         let group = window.attrs.group.and_then(|win| {
             let id = self.windows.get(&win).copied()?;
@@ -2192,6 +2221,8 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
 
         if fullscreen {
             toplevel.set_fullscreen(None);
+        } else if maximized {
+            toplevel.set_maximized();
         }
 
         let wl_decoration = self.decoration_manager.as_ref().map(|decoration_manager| {
@@ -2263,7 +2294,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             b.run_on(&mut self.world);
         }
 
-        ToplevelData {
+        let data = ToplevelData {
             xdg: XdgSurfaceData {
                 surface: xdg,
                 configured: false,
@@ -2277,7 +2308,11 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
                 wl: wl_decoration,
                 satellite: sat_decoration,
             },
+        };
+        if let Some(hints) = &size_hints {
+            event::update_size_hints(&data, hints, scale);
         }
+        data
     }
 
     fn create_popup(&mut self, entity: Entity, xdg: XdgSurface, parent: x::Window) -> PopupData {

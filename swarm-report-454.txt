@@ -1,0 +1,131 @@
+Task #454 worker report (claude)
+Branch: swarm/task-454
+PR: (see end of file)
+
+SUMMARY
+The transform from X11 root coordinates to output rects is correct. I measured
+it on the device: fitting requests come back unchanged, and DP-4's X11 rect
+5160x2160+0+1080 is exactly DP-4's 3440x1440 screen. Resolve is not being
+mistranslated. It asks for exactly DP-4's X11 rect itself. Two spec
+assumptions are wrong:
+  - The X root is 9000x3240, not 5160x2160. DP-4 = 5160x2160+0+1080,
+    DP-2 = 3840x2160+5160+1080, HDMI-A-3 = 1920x1080+3240+0
+    (xrandr --listmonitors, gebuntu, 2027-01-01).
+  - Resolve's own request, read live from its window (xprop, pid 852339,
+    started 08:57):
+      WM_NORMAL_HINTS: user specified location 0,1080, size 5160x2160,
+      min 2690x1520, resize inc 2x2, gravity Static;
+      _MOTIF_WM_HINTS 0x2,0x1,0x0 (undecorated).
+    That is DP-4's X11 rect exactly. PR #6 moved the "game" fullscreen
+    heuristic into X11 coordinates, where this now matches, so Resolve became
+    FULLSCREEN. Under PR #5 the heuristic compared against DP-4's raw mode
+    size (3440x1440), so it did not match (evidence 2: 5160x2160, state
+    empty).
+
+WHAT WAS ACTUALLY WRONG IN SATELLITE, AND THE FIXES (3 changes)
+1. A real transform bug at window creation. create_toplevel sent
+   WM_NORMAL_HINTS min/max to xdg_toplevel.set_min/max_size in raw X11
+   pixels. Later hint updates (event::update_size_hints) already divide by
+   the scale. Resolve's 2690x1520 X11 minimum was therefore sent as a
+   2690x1520 LOGICAL minimum, which is taller than DP-4 (1440 logical). The
+   window could not be made to fit DP-4, whatever its state. Fix: the
+   creation path now uses update_size_hints, so 2690x1520 is sent as
+   1793x1013. The splash fixed-size path uses it too.
+2. Choosing the initial state (geometry::initial_state). It now runs AFTER the
+   clamp, on X11 rects:
+   - Fullscreen: the game heuristic only, and only for a geometry the client
+     really asked for, from a window with no resizable WM_NORMAL_HINTS
+     (games). Behaviour for games is unchanged.
+   - Maximized (new): the placed geometry is exactly an output's rect, and
+     either the window is resizable (Resolve) or the clamp shrank or moved it
+     there (restored 5160x2160+0+1103, root-sized requests). A floating
+     output-sized window gets its bottom pushed off DP-4 by the 60 px of
+     title bar and panel. Maximized puts it in ShojiWM's work area with its
+     top row reachable, and it can be restored.
+   - Normal otherwise.
+   The size_clamped flag became geometry_clamped, since a position-only clamp
+   also counts.
+3. A 1 px round-trip growth, toplevels only. The surface is advertised as
+   ceil(x11 / 1.5) logical px. ShojiWM echoes that back and satellite
+   multiplied it again: 800 -> 534 -> 801. An echoed size now keeps the X11
+   size (800x600 stays 800x600). Popups keep their existing, tested round-up.
+
+TESTS
+cargo test: lib 185 passed (179 before), integration 48 passed, 0 failed.
+cargo fmt clean. clippy: the same 6 errors as the base commit, none in the
+changed code. New tests, each checked to FAIL on the old code:
+  scaling::resolve_request_is_maximized_not_fullscreen (Resolve's exact hints)
+  scaling::initial_size_hints_are_logical (min 2690x1520 -> 1793x1013)
+  scaling::echoed_logical_size_keeps_x11_size (800x600 stays, 1000 -> 1500)
+  scaling::restored_output_sized_geometry_is_not_fullscreen (now maximized)
+  tests::oversized_toplevel_requests_maximized
+  geometry::initial_state_on_live_layout, geometry::resizable_hints (unit)
+Existing tests: oversized_toplevel_clamped_on_map was updated, because it now
+maps maximized and testwl answers that with a 100x100 configure. All other
+tests are unchanged.
+
+ON-DEVICE PRE-CHECK (acceptance 2), gebuntu, 2027-01-01 ~09:10
+Method (new, in tools/): check-placement-isolated.sh BINARY runs the candidate
+satellite as a SEPARATE X display (:48) on the live ShojiWM. It uses the same
+outputs and the same env (COMPOSITOR_SCALING=1, BASE_SCALE=1.5) and its own
+Xwayland, so Gen's session and its X server are untouched. It maps
+x11-placement-probe.c windows (solid magenta, with Resolve-style hints) and
+xterms. It reads back the X11 geometry and _NET_WM_STATE, and screenshots
+each output (grim) to find the window on screen.
+Baseline = main a92e8cb (PR #6, what is deployed now)
+  sha256 1a65f78b354b7c4094eea8c2f9cf484b1ed368eae95b6da587ac67ae11345c9a
+Candidate = this branch
+  sha256 bc8d19ab3e4952866e18d6f778a874778c19f1bbe7085ac11e93791197412619
+X11 result = WxH of the X window + state; DP-4 screen = rect in DP-4 px.
+                                baseline                      candidate
+  800x600+100+100 (pixels)      801x600 normal                800x600 normal
+                                DP-4 533x399+1454+536         DP-4 533x399+1454+536
+  Resolve-equiv 5160x2160       5160x2160 FULLSCREEN          4938x1893 MAXIMIZED
+   +0+1080 min 2690x1520        DP-4 3440x1440+0+0 (covers    DP-4 3291x1261+74+104
+   inc 2x2 undecorated          panels, no way out)           (inside DP-4, top row
+                                                              visible below panel)
+  same at +0+1103               5160x2160 normal              4938x1893 MAXIMIZED
+                                DP-4 3440x1379+0+60           DP-4 3291x1261+74+104
+                                (bottom 60 px off screen)
+  root-sized 9000x3240+0+0      5160x2160 normal, bottom      4938x1893 MAXIMIZED
+                                60 px off screen              DP-4 3291x1261+74+104
+  game 5160x2160+0+1080,        FULLSCREEN                    FULLSCREEN (unchanged)
+   no hints (and at +0+0)
+  xterm -geometry 80x24+100+100 484x316 normal                484x316 normal
+  xterm -geometry 800x600+...   4804x2160 normal              4804x2160 normal
+No candidate window spans outputs or the root. Every maximized window lies
+inside DP-4 (74+3291 <= 3440, 104+1261 <= 1440).
+Limits of this check:
+  - ShojiWM puts new windows on the monitor under the cursor. In one earlier
+    candidate run the pointer was on DP-2, and the same windows went to DP-2
+    (Resolve-equiv: maximized 3810x2037, top at +60). The table above is the
+    run where the pointer was on DP-4. I had no tool to pin the pointer.
+  - After the first small window, small windows open underneath existing
+    windows (Resolve / browser), so the screenshot cannot see them. Their X11
+    sizes above are still exact. The big maximized/fullscreen windows are
+    raised and were measured on screen.
+  - The X11 x/y of the isolated instance stay at the output origin. ShojiWM
+    only gives the position protocol to its embedded satellite. On-screen
+    positions come from the screenshots.
+  - Real Resolve was not started on the test display (it was already running
+    in Gen's session). The probe copies its live hints exactly.
+
+ACCEPTANCE ITEMS THAT CANNOT BE MET AS WRITTEN
+  - "xterm -geometry 800x600+100+100 exactly as requested on DP-4": xterm
+    geometry is in character cells. 800x600 = 4804x7804 px, larger than DP-4
+    (5160x2160), so satellite clamps it to 4804x2160. Also, +100+100 is not
+    on DP-4 or on any output in a 9000x3240 root (DP-4 starts at y=1080), and
+    ShojiWM ignores X positions and centres new windows on the cursor
+    monitor. The pixel equivalent (xmessage/probe 800x600) now keeps exactly
+    800x600 (it was 801x600).
+
+NEEDS GEN (acceptance 3, deploy)
+  - After merging: bump the xwayland-satellite pin in ShojiWM
+    (src/shojiwm_lib/Cargo.toml, now a92e8cb), rebuild and reinstall
+    shoji_wm, then restart the session.
+  - Then start Resolve with the pointer on DP-4. Expect: _NET_WM_STATE =
+    MAXIMIZED_VERT,MAXIMIZED_HORZ (not FULLSCREEN), about 4938x1893 X11
+    inside DP-4, top row below the panel. Un-maximize with the usual
+    ShojiWM binding.
+  - Re-run against the installed build at any time:
+      tools/check-placement-isolated.sh <satellite binary>
