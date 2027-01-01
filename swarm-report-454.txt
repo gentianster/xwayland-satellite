@@ -1,6 +1,12 @@
 Task #454 worker report (claude)
 Branch: swarm/task-454
-PR: https://github.com/gentianster/xwayland-satellite/pull/7
+Deliverable: spec-x11-transform-rootfix-2027-01-01.md, sealed as the
+authoritative spec. It corrects the #454 draft's diagnosis.
+Reference implementation: commit 51c9ddd on this branch, draft PR
+https://github.com/gentianster/xwayland-satellite/pull/7 (a reference PR, not
+the #455 deliverable). #455 (agy) may adopt it.
+Held task #455: spec and acceptance updated to the sealed spec, then
+reconfirmed.
 
 SUMMARY
 The transform from X11 root coordinates to output rects is correct. I measured
