@@ -1,0 +1,60 @@
+Task #455 worker report (agy)
+Branch: swarm/task-455
+PR: https://github.com/gentianster/xwayland-satellite/pull/8
+
+SUMMARY
+Adopted and verified the reference implementation from swarm/task-454
+(commit 51c9ddd / draft PR #7, sealed spec commit 1f9de8a) against all
+requirements and acceptance criteria of Task #455.
+
+Implemented changes (already present on branch from 51c9ddd):
+1. Initial size hints in logical pixels: create_toplevel now routes
+   WM_NORMAL_HINTS (and splash fixed-size hints) through
+   event::update_size_hints so min/max sizes are divided by the surface scale
+   and account for satellite decorations (e.g. Resolve's 2690x1520 X11 min
+   becomes 1793x1013 logical).
+2. Post-clamp initial state in X11 root coordinates (geometry::initial_state):
+   - Fullscreen: only when the game heuristic (looks_fullscreen) matches an
+     unclamped request and WM_NORMAL_HINTS does not indicate a resizable
+     window.
+   - Maximized: when the placed rect equals an output's X11 rect and either
+     the window is resizable (e.g. Resolve) or the clamp shrank/moved it
+     (e.g. 5160x2160+0+1103 or root-sized 9000x3240+0+0). Sends
+     xdg_toplevel.set_maximized before initial commit.
+   - Normal otherwise.
+   - Renamed size_clamped to geometry_clamped so position-only clamps count.
+3. No 1 px round-trip growth on toplevels: event::logical_to_x11_len keeps
+   current_x11 when the compositor's configured logical length equals
+   ceil(current_x11 / scale) (800 -> 534 -> 800, not 801). Popup round-up
+   behavior is unchanged.
+
+VERIFICATION
+1. Formatting & Tests:
+   - cargo fmt --check: passed
+   - cargo test: 185 lib unit tests passed, 48 integration tests passed, 0 failed.
+2. On-device pre-check (gebuntu, live ShojiWM, pointer on DP-4):
+   - Built release binary: cargo build --release
+   - Ran: tools/check-placement-isolated.sh ./target/release/xwayland-satellite 49
+   - Root: 9000x3240
+   - Outputs (xrandr --listmonitors):
+     - DP-2: 3840x2160+5160+1080
+     - HDMI-A-3: 1920x1080+3240+0
+     - DP-4: 5160x2160+0+1080
+   - Probe & xterm results on DP-4:
+     - [xmessage-like] 800x600+100+100 -> actual=800x600+0+1080 state=none
+       DP-4:onscreen=277x399+1454+536 (of 3440x1440) top_margin=536
+     - [resolve] 5160x2160+0+1080 --min 2690x1520 --inc 2x2 --undecorated ->
+       actual=4938x1893+0+1080 state=MAXIMIZED_VERT,MAXIMIZED_HORZ
+       DP-4:onscreen=3291x1261+74+104 (of 3440x1440) top_margin=104
+     - [resolve-1103] 5160x2160+0+1103 --min 2690x1520 --inc 2x2 --undecorated ->
+       actual=4938x1893+0+1080 state=MAXIMIZED_VERT,MAXIMIZED_HORZ
+       DP-4:onscreen=3291x1261+74+104 (of 3440x1440) top_margin=104
+     - [game] 5160x2160+0+1080 -> actual=5160x2160+0+1080 state=FULLSCREEN
+       DP-4:onscreen=3439x1439+0+0 (of 3440x1440) top_margin=0
+     - [game-origin] 5160x2160+0+0 -> actual=5160x2160+0+1080 state=FULLSCREEN
+       DP-4:onscreen=3439x1439+0+0 (of 3440x1440) top_margin=0
+     - [root-sized] 9000x3240+0+0 --min 2690x1520 ->
+       actual=4938x1893+0+1080 state=MAXIMIZED_VERT,MAXIMIZED_HORZ
+       DP-4:onscreen=3291x1261+74+104 (of 3440x1440) top_margin=104
+     - [xterm 800x600+100+100] -> actual=4804x2160+0+1080 state=none
+     - [xterm 80x24+100+100] -> actual=484x316+0+1080 state=none

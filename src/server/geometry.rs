@@ -148,6 +148,56 @@ pub(crate) fn looks_fullscreen(req: Rect, outputs: &[Rect]) -> bool {
     })
 }
 
+/// What a newly mapped toplevel that sets no `_NET_WM_STATE` of its own
+/// should ask the compositor for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InitialState {
+    Normal,
+    Maximized,
+    Fullscreen,
+}
+
+/// Whether WM_NORMAL_HINTS describe a window the user can resize: a minimum
+/// size and either no maximum or a maximum different from it. Without hints
+/// we cannot tell (most games set none), so this is `false`.
+pub(crate) fn hints_allow_resize(hints: Option<&crate::xstate::WmNormalHints>) -> bool {
+    hints.is_some_and(|h| {
+        h.min_size.is_some() && h.max_size.is_none_or(|max| Some(max) != h.min_size)
+    })
+}
+
+/// Decides the initial state of a new toplevel. All rects are X11 root
+/// coordinates. `requested` is the geometry the client asked for, `placed`
+/// that geometry after [`clamp_to_work_area`]; `clamped_before` says the
+/// client's ConfigureRequest had already been clamped to get `requested`.
+///
+/// - Fullscreen: the game heuristic ([`looks_fullscreen`]) on a geometry the
+///   client really asked for, from a window that is not declared resizable.
+/// - Maximized: the window fills an output exactly, and it is a resizable
+///   application window (Resolve requests DP-4's 5160x2160+0+1080 with a
+///   2690x1520 minimum size) or it only fills the output because the clamp
+///   shrank or moved it. A maximized window gets the compositor's work area
+///   (below panels, with its title bar on screen) and can be restored,
+///   whereas a floating output-sized window has its title bar or bottom edge
+///   pushed off the output.
+/// - Normal otherwise.
+pub(crate) fn initial_state(
+    requested: Rect,
+    placed: Rect,
+    clamped_before: bool,
+    resizable: bool,
+    outputs: &[Rect],
+) -> InitialState {
+    if !clamped_before && !resizable && looks_fullscreen(requested, outputs) {
+        return InitialState::Fullscreen;
+    }
+    let clamped = clamped_before || placed != requested;
+    if (clamped || resizable) && outputs.contains(&placed) {
+        return InitialState::Maximized;
+    }
+    InitialState::Normal
+}
+
 /// Picks the primary output among `outputs` (name, rect): the one named
 /// `configured` if given and present, else the largest one (the first in
 /// order on ties).
@@ -350,6 +400,72 @@ mod tests {
         assert!(!looks_fullscreen(rect(100, 100, 800, 600), &LIVE));
         assert!(!looks_fullscreen(rect(100, 100, 4804, 7804), &LIVE));
         assert!(!looks_fullscreen(DP4, &[]));
+    }
+
+    #[test]
+    fn resizable_hints() {
+        use crate::xstate::{WinSize, WmNormalHints};
+        let size = |width, height| Some(WinSize { width, height });
+        let hints = |min_size, max_size| WmNormalHints { min_size, max_size };
+        assert!(!hints_allow_resize(None));
+        assert!(!hints_allow_resize(Some(&hints(None, None))));
+        // Resolve: minimum size only.
+        assert!(hints_allow_resize(Some(&hints(size(2690, 1520), None))));
+        assert!(hints_allow_resize(Some(&hints(
+            size(100, 100),
+            size(5160, 2160)
+        ))));
+        // Fixed size (min == max).
+        assert!(!hints_allow_resize(Some(&hints(
+            size(5160, 2160),
+            size(5160, 2160)
+        ))));
+    }
+
+    #[test]
+    fn initial_state_on_live_layout() {
+        use InitialState::*;
+        let state = |req, placed, clamped_before, resizable| {
+            initial_state(req, placed, clamped_before, resizable, &LIVE)
+        };
+        // Resolve: exactly DP-4's X11 rect, resizable -> maximized, not the
+        // game heuristic's fullscreen.
+        assert_eq!(state(DP4, DP4, false, true), Maximized);
+        // A game (no hints) sized and placed like an output, or at 0,0.
+        assert_eq!(state(DP4, DP4, false, false), Fullscreen);
+        let origin = rect(0, 0, 5160, 2160);
+        assert_eq!(state(origin, DP4, false, false), Fullscreen);
+        // A resizable window at 0,0 only fills DP-4 after the clamp moved it.
+        assert_eq!(state(origin, DP4, false, true), Maximized);
+        // Resolve's restored 5160x2160+0+1103: moved onto DP-4's rect.
+        assert_eq!(
+            state(rect(0, 1103, 5160, 2160), DP4, false, false),
+            Maximized
+        );
+        // A root-sized request clamped to DP-4, here or in a ConfigureRequest.
+        assert_eq!(state(rect(0, 0, 9000, 3240), DP4, false, false), Maximized);
+        assert_eq!(state(DP4, DP4, true, false), Maximized);
+        // xterm -geometry 800x600 (4804x7804 px) clamped to 4804x2160: it
+        // does not fill DP-4, so it stays a normal window.
+        let xterm = rect(100, 1080, 4804, 2160);
+        assert_eq!(
+            state(rect(100, 100, 4804, 7804), xterm, false, true),
+            Normal
+        );
+        // Ordinary windows, resizable or not.
+        for resizable in [false, true] {
+            let r = rect(100, 100, 800, 600);
+            assert_eq!(state(r, r, false, resizable), Normal);
+            let r = rect(300, 1300, 800, 600);
+            assert_eq!(state(r, r, false, resizable), Normal);
+            // DP-4's raw mode size is not an output size in X11 coordinates.
+            let r = rect(0, 1080, 3440, 1440);
+            assert_eq!(state(r, r, false, resizable), Normal);
+            // HDMI-sized, but on DP-4.
+            let r = rect(100, 1200, 1920, 1080);
+            assert_eq!(state(r, r, false, resizable), Normal);
+        }
+        assert_eq!(initial_state(DP4, DP4, false, true, &[]), Normal);
     }
 
     #[test]
