@@ -1,6 +1,6 @@
 Task #454 worker report (claude)
 Branch: swarm/task-454
-PR: (see end of file)
+PR: https://github.com/gentianster/xwayland-satellite/pull/7
 
 SUMMARY
 The transform from X11 root coordinates to output rects is correct. I measured
